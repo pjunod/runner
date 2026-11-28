@@ -2519,6 +2519,7 @@ async fn get_history(
     let now = unix_now();
     let entries = tokio::task::spawn_blocking(move || {
         db.read_page(limit, offset, since)
+            .map_err(Box::<dyn std::error::Error + Send + Sync>::from)
             .and_then(|(entries, total)| {
                 let incarnation = db.incarnation()?;
                 // Record the pull before decorating: this poll SAW these
@@ -2586,7 +2587,7 @@ async fn get_history(
                                     .unwrap_or(nzbd_types::JobKind::Nzb)),
                             );
                         }
-                        Ok::<_, nzbd_state::StateError>(v)
+                        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(v)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok((entries, total, db.sync_status(), incarnation))
