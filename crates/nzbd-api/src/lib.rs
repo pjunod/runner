@@ -2514,11 +2514,14 @@ async fn get_history(
     let limit = q.limit.unwrap_or(200).min(10_000);
     let offset = q.offset.unwrap_or(0);
     let since = q.since_seq;
+    let inventory = st.engine.artifacts();
     let consumer = consumer_name(&headers);
     let now = unix_now();
     let entries = tokio::task::spawn_blocking(move || {
         db.read_page(limit, offset, since)
-            .map(|(entries, total)| {
+            .map_err(Box::<dyn std::error::Error + Send + Sync>::from)
+            .and_then(|(entries, total)| {
+                let incarnation = db.incarnation()?;
                 // Record the pull before decorating: this poll SAW these
                 // entries. Both shapes count — a `since_seq` catch-up walk is
                 // still the consumer reading them. A failure here is not worth
@@ -2548,6 +2551,17 @@ async fn get_history(
                                 || e.params.iter().any(|(k, _)| k == "*URL"));
                         let mut v = serde_json::to_value(&e).unwrap_or_else(|_| json!({}));
                         if let Some(o) = v.as_object_mut() {
+                            if since.is_some() {
+                                if let Some(wire) = history_terminal_wire(
+                                    &e,
+                                    &incarnation,
+                                    inventory.terminal(e.job.0)?,
+                                ) {
+                                    for (key, value) in wire {
+                                        o.entry(key).or_insert(value);
+                                    }
+                                }
+                            }
                             o.insert(
                                 "torrent_role".into(),
                                 json!(e
@@ -2573,16 +2587,16 @@ async fn get_history(
                                     .unwrap_or(nzbd_types::JobKind::Nzb)),
                             );
                         }
-                        v
+                        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(v)
                     })
-                    .collect::<Vec<_>>();
-                (entries, total, db.sync_status())
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((entries, total, db.sync_status(), incarnation))
             })
-            .and_then(|(entries, total, sync)| {
+            .and_then(|(entries, total, sync, incarnation)| {
                 // Contract §2.5: the cursor is `(incarnation, seq)`. A consumer
                 // whose stored incarnation differs, or whose cursor is below
                 // `retained_min_seq`, has lost continuity and must reconcile.
-                let continuity = (db.incarnation()?, db.head_seq()?, db.retained_min_seq()?);
+                let continuity = (incarnation, db.head_seq()?, db.retained_min_seq()?);
                 Ok((entries, total, sync, continuity))
             })
     })
@@ -2601,6 +2615,29 @@ async fn get_history(
         .into_response(),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// Match the portable completion identity before replaying the same terminal
+/// that SSE emits. The local sequence can change when history is rebuilt,
+/// and the history append is visible before the inventory's stamp lands.
+fn history_terminal_wire(
+    entry: &nzbd_state::HistoryEntry,
+    incarnation: &str,
+    terminal: Option<nzbd_state::artifacts::JobTerminal>,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let mut terminal = terminal?;
+    if terminal.entry.completed_at_unix != entry.completed_at_unix
+        || terminal.entry.status != entry.status
+        || terminal.transfer != nzbd_types::transfer_of(&entry.params)
+    {
+        return None;
+    }
+    terminal.history_seq = Some(entry.seq);
+    terminal.history_incarnation = Some(incarnation.to_owned());
+    match event_json(&nzbd_engine::terminal::event_for(&terminal)?).1 {
+        serde_json::Value::Object(wire) => Some(wire),
+        _ => None,
     }
 }
 
@@ -4888,6 +4925,7 @@ mod tests {
             .unwrap();
         let mut events = engine.subscribe();
         let response = app
+            .clone()
             .oneshot(
                 axum::http::Request::post(format!("/api/v1/jobs/{}/actions/delete", id.0))
                     .body(axum::body::Body::empty())
@@ -4903,6 +4941,34 @@ mod tests {
         assert_eq!(terminal.transfer.as_deref(), Some("t-cancel-1"));
         assert_eq!(terminal.history_seq, Some(entry.seq));
         assert!(terminal.emitted);
+        let mut unstamped = terminal.clone();
+        unstamped.history_seq = None;
+        unstamped.history_incarnation = None;
+        let recovered = history_terminal_wire(&entry, "rebuilt", Some(unstamped)).unwrap();
+        assert_eq!(recovered["outcome"], "cancelled");
+        assert_eq!(recovered["history_incarnation"], "rebuilt");
+        let mut reused = entry.clone();
+        reused.params.clear();
+        assert!(history_terminal_wire(&reused, "rebuilt", Some(terminal)).is_none());
+        let replay = app
+            .oneshot(
+                axum::http::Request::get(format!("/api/v1/history?since_seq={}", entry.seq - 1))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::OK);
+        let replay = body_json(replay).await;
+        let replayed = replay["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["seq"] == entry.seq)
+            .expect("the terminal must be replayable after a disconnect");
+        assert_eq!(replayed["transfer"], "t-cancel-1");
+        assert_eq!(replayed["outcome"], "cancelled");
+        assert_eq!(replayed["blames_release"], false);
         let (mut deleted, mut cancelled) = (false, false);
         while let Ok(event) = events.try_recv() {
             match event {
