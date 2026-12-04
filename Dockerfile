@@ -11,7 +11,7 @@
 # side doesn't exist yet makes Docker create a directory in its place,
 # and the first-run setup UI couldn't persist the config it writes.
 
-FROM rust:1.100.0-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS build
+FROM rust:1.100.1-bookworm@sha256:49b7b30d7c9511319995d1d5f6ad7a1859588064d6d8cb67dac487c548d71d86 AS build
 # The build context deliberately excludes `.git` (see .dockerignore), so
 # the binary cannot work out its own commit — it has to be told. Without
 # this the daemon reports `<version>+unknown`, which is deliberately loud:
