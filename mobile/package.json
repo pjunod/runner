@@ -8,24 +8,24 @@
     "expo-build-properties": "~58.0.12",
     "expo-constants": "~58.0.16",
     "expo-document-picker": "~58.0.5",
-    "expo-file-system": "~58.0.14",
+    "expo-file-system": "~58.0.15",
     "expo-secure-store": "~58.0.3",
     "expo-status-bar": "~58.0.5",
-    "react": "19.3.0",
+    "react": "19.3.1",
     "react-native": "0.88.1",
     "react-native-safe-area-context": "~5.11.1"
   },
   "devDependencies": {
     "@react-native/jest-preset": "0.88.1",
     "@types/jest": "^30.0.0",
-    "@types/react": "~19.3.0",
-    "expo-doctor": "^1.20.1",
+    "@types/react": "~19.3.3",
+    "expo-doctor": "^1.21.9",
     "jest": "^30.5.2",
-    "jest-expo": "~58.0.14",
+    "jest-expo": "~58.0.16",
     "patch-package": "8.0.1",
     "typescript": "~7.0.2",
     "deepmerge": "file:vendor/deepmerge",
-    "react-test-renderer": "19.3.0"
+    "react-test-renderer": "19.3.1"
   },
   "scripts": {
     "start": "expo start",
