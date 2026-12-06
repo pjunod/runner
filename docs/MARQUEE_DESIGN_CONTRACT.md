@@ -5,8 +5,9 @@
 
 Companion to the [UI design reference](UI_DESIGN_REFERENCE.md) (the rules) —
 this is *the one design built from them*: its identifiers, exact colours,
-navigation and screens. The same copy lives in all three repositories; a
-change to it is made in all three in the same effort. Each repository's own
+navigation and screens. The same text lives in all three repositories, apart
+from the rendering paths in §6; a change to it is made in all three in the
+same effort. Each repository's own
 plan says which files implement it.
 
 Marquee is a trial. The owner asked for the 2026-12-06 renderings to be built
@@ -142,6 +143,8 @@ destination this table omits, it keeps it in its current position.
 
 The renderings are the visual target; where a rendering and this text
 disagree, this text wins and the disagreement is a bug to report.
+They are standalone HTML files under [renderings/marquee/](renderings/marquee/) (this repository's page in dark and light; the full set is in Cinema under `docs/mockups/marquee/`),
+named as in the table. Titles, speeds and sizes in them are invented.
 
 | Rendering | App and client | What it must get right |
 |---|---|---|

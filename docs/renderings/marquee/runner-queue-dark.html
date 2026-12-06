@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Runner queue</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;font-family:Inter,system-ui,sans-serif;--bg:#0E0F13;--surface:#16181D;--raised:#1F2128;--border:#2D3039;--text:#EEEFF2;--text2:#B0B3BC;--text3:#8A8E99;--accent:#8B8FF5;--accent-text:#A5A8FF;--on-accent:#0E0F13;--ok:#4CC38A;--warn:#F0B429;--bad:#F2766B}
+.t-light{--bg:#F7F8FA;--surface:#FFFFFF;--raised:#ECEEF2;--border:#DCDFE5;--text:#1B1D23;--text2:#555A66;--text3:#656A79;--accent:#4F46E5;--accent-text:#4338CA;--on-accent:#FFFFFF;--ok:#18794E;--warn:#8A5A00;--bad:#C5312A}
+a{color:var(--accent-text)}a:hover{color:var(--text)}
+.nav{display:flex;align-items:center;justify-content:space-between;height:36px;padding:0 12px;border-radius:8px;border:0;background:none;color:var(--text2);font:500 14px Inter,sans-serif}
+.nav.on{background:var(--raised);color:var(--text);font-weight:600}
+th{padding:0 12px;height:40px;text-align:left;font-size:12px;font-weight:600;color:var(--text2);white-space:nowrap}
+td{padding:0 12px;font-size:14px;border-top:1px solid var(--border);white-space:nowrap;font-variant-numeric:tabular-nums}
+.r{text-align:right}
+.card{border:1px solid var(--border);border-radius:12px;background:var(--surface)}
+.btn{height:32px;padding:0 12px;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--text);font:500 13px Inter,sans-serif}
+.stat{display:flex;flex-direction:column;gap:2px}
+.k{font-size:12px;color:var(--text2)}
+.v{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums}
+input[type=checkbox]{width:16px;height:16px;accent-color:var(--accent);margin:0;vertical-align:middle}
+</style>
+</head>
+<body>
+<div class="t-dark" style="min-height: 780px; background: var(--bg); color: var(--text); display: flex; flex-wrap: wrap; align-items: stretch">
+<aside style="flex: 1 1 200px; max-width: 220px; box-sizing: border-box; padding: 24px 16px; border-right: 1px solid var(--border); display: flex; flex-direction: column; gap: 20px">
+<div style="display: flex; align-items: center; gap: 10px; padding: 0 12px; font-size: 18px; font-weight: 700"><span style="width: 10px; height: 10px; border-radius: 50%; background: var(--accent)"></span>runner</div>
+<nav aria-label="Main" style="display: flex; flex-direction: column; gap: 2px">
+<button class="nav on">Queue<span style="font-weight: 500; color: var(--text2)">7</span></button><button class="nav">History</button><button class="nav">Settings</button>
+</nav>
+</aside>
+<main style="flex: 999 1 560px; min-width: 0; box-sizing: border-box; padding: 32px; display: flex; flex-direction: column; gap: 20px">
+<section class="card" aria-label="Status" style="padding: 14px 20px; display: flex; flex-wrap: wrap; align-items: center; gap: 16px 40px">
+<div style="display: flex; align-items: center; gap: 14px">
+<div class="stat"><span class="k">Speed</span><span style="font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums">42.6 MB/s</span></div>
+<svg width="120" height="36" viewBox="0 0 120 36" fill="none" role="img" aria-label="Speed over the last 10 minutes, rising"><path d="M2 28l12-4 12 6 12-10 12 3 12-9 12 4 12-8 12 2 10-6" stroke="var(--accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+</div>
+<div class="stat"><span class="k">Remaining</span><span class="v">96.4 GB · about 38 min</span></div>
+<div class="stat"><span class="k">Free disk</span><span class="v">1.8 TB</span></div>
+<div class="stat"><span class="k">Servers</span><span class="v" style="display: flex; align-items: center; gap: 6px; color: var(--ok)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg>Connected</span></div>
+<div style="margin-left: auto; display: flex; flex-wrap: wrap; gap: 8px"><label class="btn" style="display: flex; align-items: center; gap: 8px">Limit<select aria-label="Speed limit" style="border: 0; background: none; color: var(--text); font: 600 13px Inter, sans-serif"><option>Unlimited</option><option>20 MB/s</option></select></label><button class="btn">Pause all</button></div>
+</section>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px; min-height: 40px">
+<h1 style="margin: 0; font-size: 24px; font-weight: 700">Queue</h1>
+
+
+<div role="toolbar" aria-label="Selected items" style="margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 4px 4px 4px 14px; border-radius: 10px; background: var(--accent); color: var(--on-accent); font-size: 13px; font-weight: 600">2 selected<button class="btn">Pause</button><button class="btn">Resume</button><button class="btn">Move to top</button><button class="btn" style="color: var(--bad)">Remove</button><button class="btn">Clear</button></div>
+
+</div>
+<div class="card" style="overflow-x: auto">
+<table style="width: 100%; border-collapse: collapse; min-width: 900px">
+<thead><tr><th style="width: 20px"><span style="position: absolute; left: -9999px">Select</span></th><th>Name</th><th style="width: 130px">State</th><th style="width: 190px">Progress</th><th class="r" style="width: 84px">Speed</th><th class="r" style="width: 70px">ETA</th><th class="r" style="width: 76px">Size</th><th style="width: 100px">Category</th></tr></thead>
+<tbody>
+
+<tr style="background: color-mix(in srgb, var(--accent) 14%, transparent); height: 40px">
+<td><input type="checkbox" checked aria-label="Salt.Road.2026.2160p.Remux.DV.TrueHD.Atmos"></td>
+<td style="max-width: 0; overflow: hidden; text-overflow: ellipsis"><span style="font-weight: 500">Salt.Road.2026.2160p.Remux.DV.TrueHD.Atmos</span><span style="color: var(--text2)"></span></td>
+<td><span style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--accent-text)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 5l12 7-12 7z"/></svg>Downloading</span></td>
+<td><span style="display: inline-block; width: 110px; height: 6px; border-radius: 3px; background: var(--raised); overflow: hidden; vertical-align: middle; margin-right: 10px"><span style="display: block; width: 64%; height: 100%; background: var(--accent)"></span></span>64%</td>
+<td class="r">18.2</td><td class="r">9 min</td><td class="r">59.6</td><td style="color: var(--text2)">movies-uhd</td>
+</tr>
+
+<tr style="background: color-mix(in srgb, var(--accent) 14%, transparent); height: 40px">
+<td><input type="checkbox" checked aria-label="Harbor.Lights.S02E05.2160p.WEB.DV"></td>
+<td style="max-width: 0; overflow: hidden; text-overflow: ellipsis"><span style="font-weight: 500">Harbor.Lights.S02E05.2160p.WEB.DV</span><span style="color: var(--text2)"></span></td>
+<td><span style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--accent-text)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 5l12 7-12 7z"/></svg>Downloading</span></td>
+<td><span style="display: inline-block; width: 110px; height: 6px; border-radius: 3px; background: var(--raised); overflow: hidden; vertical-align: middle; margin-right: 10px"><span style="display: block; width: 31%; height: 100%; background: var(--accent)"></span></span>31%</td>
+<td class="r">24.4</td><td class="r">6 min</td><td class="r">12.8</td><td style="color: var(--text2)">shows</td>
+</tr>
+
+<tr style="background: transparent; height: 40px">
+<td><input type="checkbox" aria-label="Harbor.Lights.S02E06.2160p.WEB.DV"></td>
+<td style="max-width: 0; overflow: hidden; text-overflow: ellipsis"><span style="font-weight: 500">Harbor.Lights.S02E06.2160p.WEB.DV</span><span style="color: var(--text2)"></span></td>
+<td><span style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--text2)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 7v5l3 2M12 3a9 9 0 100 18 9 9 0 000-18z"/></svg>Queued</span></td>
+<td><span style="display: inline-block; width: 110px; height: 6px; border-radius: 3px; background: var(--raised); overflow: hidden; vertical-align: middle; margin-right: 10px"><span style="display: block; width: 0%; height: 100%; background: var(--text3)"></span></span>0%</td>
+<td class="r">—</td><td class="r">—</td><td class="r">13.1</td><td style="color: var(--text2)">shows</td>
+</tr>
+
+<tr style="background: transparent; height: 40px">
+<td><input type="checkbox" aria-label="The.Quiet.Orbit.2026.2160p.Remux.HDR10"></td>
+<td style="max-width: 0; overflow: hidden; text-overflow: ellipsis"><span style="font-weight: 500">The.Quiet.Orbit.2026.2160p.Remux.HDR10</span><span style="color: var(--text2)"></span></td>
+<td><span style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--text2)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 7v5l3 2M12 3a9 9 0 100 18 9 9 0 000-18z"/></svg>Queued</span></td>
+<td><span style="display: inline-block; width: 110px; height: 6px; border-radius: 3px; background: var(--raised); overflow: hidden; vertical-align: middle; margin-right: 10px"><span style="display: block; width: 0%; height: 100%; background: var(--text3)"></span></span>0%</td>
+<td class="r">—</td><td class="r">—</td><td class="r">48.2</td><td style="color: var(--text2)">movies-uhd</td>
+</tr>
+
+<tr style="background: transparent; height: 40px">
+<td><input type="checkbox" aria-label="Northfield.S01.1080p.BluRay"></td>
+<td style="max-width: 0; overflow: hidden; text-overflow: ellipsis"><span style="font-weight: 500">Northfield.S01.1080p.BluRay</span><span style="color: var(--text2)"></span></td>
+<td><span style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--text)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 5v14M15 5v14"/></svg>Paused</span></td>
+<td><span style="display: inline-block; width: 110px; height: 6px; border-radius: 3px; background: var(--raised); overflow: hidden; vertical-align: middle; margin-right: 10px"><span style="display: block; width: 47%; height: 100%; background: var(--text3)"></span></span>47%</td>
+<td class="r">—</td><td class="r">—</td><td class="r">38.0</td><td style="color: var(--text2)">shows</td>
+</tr>
+
+<tr style="background: transparent; height: 40px">
+<td><input type="checkbox" aria-label="Glasshouse.2025.2160p.WEB"></td>
+<td style="max-width: 0; overflow: hidden; text-overflow: ellipsis"><span style="font-weight: 500">Glasshouse.2025.2160p.WEB</span><span style="color: var(--text2)"> · no data for 4 min</span></td>
+<td><span style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--warn)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4l9 16H3zM12 10v4M12 17v.5"/></svg>Stalled</span></td>
+<td><span style="display: inline-block; width: 110px; height: 6px; border-radius: 3px; background: var(--raised); overflow: hidden; vertical-align: middle; margin-right: 10px"><span style="display: block; width: 82%; height: 100%; background: var(--warn)"></span></span>82%</td>
+<td class="r">0.0</td><td class="r">—</td><td class="r">21.7</td><td style="color: var(--text2)">movies-uhd</td>
+</tr>
+
+<tr style="background: transparent; height: 40px">
+<td><input type="checkbox" aria-label="Kite.Weather.2026.1080p.WEB"></td>
+<td style="max-width: 0; overflow: hidden; text-overflow: ellipsis"><span style="font-weight: 500">Kite.Weather.2026.1080p.WEB</span><span style="color: var(--text2)"> · repair failed, 12 blocks missing</span></td>
+<td><span style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--bad)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>Failed</span></td>
+<td><span style="display: inline-block; width: 110px; height: 6px; border-radius: 3px; background: var(--raised); overflow: hidden; vertical-align: middle; margin-right: 10px"><span style="display: block; width: 96%; height: 100%; background: var(--bad)"></span></span>96%</td>
+<td class="r">—</td><td class="r">—</td><td class="r">6.4</td><td style="color: var(--text2)">movies</td>
+</tr>
+
+</tbody>
+</table>
+</div>
+<div style="font-size: 13px; color: var(--text2)">7 items · sizes in GB, speeds in MB/s · <kbd style="font: 500 12px Inter, sans-serif; border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px">?</kbd> keyboard shortcuts</div>
+</main>
+</div>
+</body>
+</html>
