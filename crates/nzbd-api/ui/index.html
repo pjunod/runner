@@ -1206,7 +1206,13 @@ try {
 
   /* Toolbar and controls: 32 px buttons, 8 px radii. */
   :root[data-layout="marquee"] .controls { margin: 0 0 16px; gap: 8px; }
+  /* Every button, disclosure and button-styled link meets the 24x24 px
+     pointer floor (design reference §2): the toolbar's `set` buttons, the
+     row move arrows, the detail's file disclosure and "download source"
+     were 19-23 px. (Checkboxes sit inside their labels, which are larger.) */
   :root[data-layout="marquee"] button { border-radius: 8px; font-weight: 500; }
+  :root[data-layout="marquee"] :is(button, summary, .btnlike) { min-width: 24px; min-height: 24px; }
+  :root[data-layout="marquee"] .btnlike { display: inline-flex; align-items: center; }
   :root[data-layout="marquee"] .controls > button { min-height: 32px; padding: 0 12px; }
   :root[data-layout="marquee"] input[type=number], :root[data-layout="marquee"] .display-settings > summary { border-radius: 8px; }
   :root[data-layout="marquee"] .display-settings > summary { padding: 5px 12px; font-size: 13px; }
