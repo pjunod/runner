@@ -70,7 +70,7 @@ cargo fmt --all --check && cargo test -p nzbd --test docs_index            # doc
 - [x] Task W — web: registries, CSS-only Marquee layout and palette, density preference, contrast harness. Rendered in headless Chrome at 1440, 1024 and 390 px, dark and light, with the API stubbed.
 - [x] Task M — mobile: registries, tokens, floating tab pill, status badges, full-width primary buttons. Typecheck and 329 tests pass. Not run on a device or simulator.
 - [x] Integration, `STATUS.md` entry, static renderings under `docs/renderings/marquee/`.
-- [ ] Adversarial review and corrections.
+- [x] Adversarial review (Fable 5.2, against `0e76f32`): 3 must-fix, 9 should-fix, 8 nits; all corrected on `claude/marquee-fixes` (`6927711`…`2732c6f`) and merged into `claude/marquee`.
 - [ ] Final gates, merge, cleanup.
 
 ## Decisions
@@ -96,6 +96,11 @@ cargo fmt --all --check && cargo test -p nzbd --test docs_index            # doc
   rail; a rail would fork the screen structure.
 - 2026-12-06 — No version bump in this change; it ships with the next
   release.
+- 2026-12-06 — After review: a WARNING history verdict gets the warning
+  triangle on the web while mobile maps it to Completed; a torrent's
+  SEEDING STOPPED in the Completed section shows the check; the health
+  treatment applies under the Marquee layout or the Marquee palette. Worth
+  the owner's look.
 
 ## What differs from the rendering
 
@@ -106,12 +111,20 @@ cargo fmt --all --check && cargo test -p nzbd --test docs_index            # doc
 - Built from the contract with no rendering: the icon rail, the phone bottom
   bar, History, Files, Probes, Logs and Settings on the web page; every
   mobile screen.
+- Status labels keep the daemon's case (`DOWNLOADING`, `SUCCESS/ALL`): `.st`
+  also carries free text, so CSS does not re-case it. An icon is shown only
+  where the page names the status (queue section, History verdict, finished
+  file, failure); elsewhere there is no icon.
+- The status strip is sticky only on screens at least 600 px tall.
+- Queue health is ink-coloured text with a dot in the health colour.
 
 ## Found on the way, not fixed here
 
 - `healthColor()` writes an inline `hsl(… 62% 46%)`; in every light palette
-  its green end is about 2.9:1 on white. It is existing script, so it is its
-  own fix.
+  its green end is about 2.9:1 on white. Marquee works around it (ink text
+  plus a dot); fixing the function for every palette is its own change.
+- Settings' sticky Save bar can cover a focused field in Classic, Plex and
+  Theater too. Marquee pads for it; the other layouts do not.
 - In the Plex layout on phones, the bottom bar covers the sticky Save bar
   and the toasts.
 - `queue-render-test` › "collapsed groups retain heading and live totals…"
@@ -126,3 +139,5 @@ cargo fmt --all --check && cargo test -p nzbd --test docs_index            # doc
 | 2026-12-06 | W | Opus 5.5 · same session | `929c866` · `b18ff36`; both harnesses pass, contrast harness 123 checks, unchanged-page pixel comparison clean |
 | 2026-12-06 | M | Opus 5.5 · same session | `1804e8f` · `293d0a3`; typecheck clean, 329 tests pass, no device run |
 | 2026-12-06 | Integration | Fable 5.2 · same session | Both tasks merged into `claude/marquee`; `STATUS.md` entry |
+| 2026-12-06 | Review | Fable 5.2 · same session | Adversarial review against `0e76f32`: 3 must-fix, 9 should-fix, 8 nits |
+| 2026-12-06 | Fixes | Opus 5.5 · same session | Twelve commits `6927711`…`2732c6f`; merged into `claude/marquee` |

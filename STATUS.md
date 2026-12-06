@@ -2,8 +2,9 @@
 
 ## Marquee — a selectable layout and palette — 2026-12-06 (no version bump)
 
-**Status:** branch `claude/marquee`, draft PR #373, in adversarial review.
-Owner: Claude (Fable 5.2 coordinating, Opus 5.5 sessions building).
+**Status:** PR #373, adversarially reviewed and corrected; it merges when
+its required checks pass. Owner: Claude (Fable 5.2 coordinating and
+reviewing, Opus 5.5 sessions building).
 
 The owner asked for the 2026-12-06 suite renderings to be built so he can
 try them and switch back. `Marquee` is now a choice in the layout and
@@ -13,19 +14,31 @@ existing layout and palette, are unchanged. Design:
 decisions and gaps: [docs/MARQUEE_UI_PLAN.md](docs/MARQUEE_UI_PLAN.md);
 standing UI rules: [docs/UI_DESIGN_REFERENCE.md](docs/UI_DESIGN_REFERENCE.md).
 
-Web: CSS only, scoped to `data-layout="marquee"` and the Marquee palette, on
-the DOM the other layouts already render. No renderer, API or SSE change. A
-new `nzbd-density` preference (compact · default · comfortable) is read only
-by Marquee rules. Mobile: floating tab pill, status badges with glyph and
-label, full-width primary buttons.
+Web: the layout and palette are CSS scoped to `data-layout="marquee"` and
+the Marquee palette, marked `marquee:begin`/`marquee:end` and pinned by the
+contrast harness. The display code changed too: a Row density
+`<label>`/select in the Display menu, `nzbd-density` in readDisplay,
+applyDisplay, saveDisplay, initDisplay, the pre-paint bootstrap and the test
+hook, and a ResizeObserver that applyDisplay starts only under Marquee so
+that keyboard focus scrolls clear of the sticky strip and Save bar. No
+renderer, API, SSE or queue-semantics change. Mobile: floating tab pill,
+status badges with glyph and label, full-width primary buttons.
 
-Verified: both UI harnesses pass unmodified (`ui dom ok: 1034 assertions`);
-the new contrast harness passes 123 checks and was shown to fail on a bad
-value; mobile typecheck and 329 tests pass. In headless Chrome, Classic, Plex
-and Theater render pixel-identical before and after, and Marquee → Classic
-through the picker matches a fresh Classic render. Not verified: the mobile
-app on a device or simulator; the web page against a live daemon (API calls
-were stubbed, SSE not exercised).
+Review: three must-fix and nine should-fix findings, all inside Marquee
+itself, all corrected. Two broke the Display menu at tablet widths (it
+collapsed to 26 px between 761 and 839 px, and sat at x = −44 in rail mode);
+one re-cased free text, so a daemon error path was shown in lower case.
+
+Verified: both UI harnesses pass unmodified (`ui dom ok: 1034 assertions`).
+The contrast and scope harness passes 124 checks, failed on a bad colour and
+on 11 of 11 scope mutants. Mobile typecheck and 330 tests pass. In headless
+Chrome, computed style and geometry of every element are identical between
+`cc7fa93` and the branch for Classic, Plex and Theater at 1440, 1024 and
+390 px, dark and light, both fresh and after Marquee → back through the
+picker. Pixel comparison is clean apart from Theater 390 px nav-band noise
+that also appears base-vs-base. Not verified: the mobile app on a device or
+simulator, screen readers, the web page against a live daemon, any browser
+but Chromium.
 
 Known gaps against the rendering: no batch bar (the queue has no row
 selection, and adding it is behaviour); queue rows are 66 · 74 · 82 px, not
