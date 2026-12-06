@@ -254,8 +254,8 @@ with any layout. Choosing another option restores it at once, with no restart.
 |---|---|
 | Marquee layout, phone | Queue · History · Logs sit in a floating pill at the bottom; the selected tab is on the raised surface in the accent text color. Tabs are at least 48 pt tall |
 | Marquee layout, wide screen (820 pt and up) | The same pill, centred at the top |
-| Marquee layout, queue | Every job card leads with a status badge — icon, label and color — from the suite vocabulary: Queued, Running, Paused, Completed, Stalled (held work, a torrent waiting for disk space), Failed. The job's own wording follows when it adds something. Cards sit on the surface color with the section stripe kept at the left edge |
-| Marquee layout, History | The status pill becomes an icon and label in the status color |
+| Marquee layout, queue | Every job card leads with a status badge — icon, label and color — from the suite vocabulary: Queued, Running, Paused, Completed, Stalled (held work, a torrent waiting for disk space), Failed. The job's own wording follows when it adds something. The badge is part of the card's one button for screen readers, not a stop of its own, and its glyph is not read. Cards sit on the surface color with the section stripe kept at the left edge |
+| Marquee layout, History | The status pill becomes an icon and label in the status color: the vocabulary's word, then the daemon's verdict as written (`Completed · SUCCESS/ALL`, `Failed · FAILURE/PAR`); a deleted entry keeps only its own word |
 | Marquee layout, primary actions | Add a download, Add to queue and Save policy become full-width accent buttons, 48 pt tall. Connect gets the same height and shape but keeps its half of the row it shares with Test connection. The compact header buttons keep their size |
 | Marquee palette | Blue-violet accent on blue-tinted neutrals, in light and dark, with the contract's exact values |
 

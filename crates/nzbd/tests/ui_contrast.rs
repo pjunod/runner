@@ -3,6 +3,9 @@
 //! and fails any text-on-surface pair under WCAG 2.2's 4.5:1, as the
 //! Marquee design contract §2 requires. It also pins the opt-in: Marquee is
 //! offered in both pickers, and an unknown stored id still paints Classic.
+//! And it pins the scoping: every CSS rule between the page's
+//! `marquee:begin` / `marquee:end` comments must be anchored on the Marquee
+//! layout or palette, and no CSS outside them may name Marquee.
 //!
 //! Needs `node` (present on GitHub runners and most dev machines);
 //! self-skips with a notice otherwise. `NZBD_REQUIRE_TOOLS` (set in CI)
@@ -33,7 +36,7 @@ fn ui_marquee_palette_meets_contrast() {
         .expect("run node harness");
     assert!(
         out.status.success(),
-        "UI contrast harness failed:\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        "UI contrast/scope harness failed:\n--- stdout ---\n{}\n--- stderr ---\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );

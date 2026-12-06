@@ -1,5 +1,5 @@
 import { JobStatus, JobSummary } from '../src/api/types';
-import { STATUS_VOCABULARY, jobStatusKind, statusKindColor } from '../src/statusVocabulary';
+import { STATUS_VOCABULARY, historyStatusKind, historyStatusLabel, jobStatusKind, statusKindColor } from '../src/statusVocabulary';
 import { resolveTheme } from '../src/theme';
 
 function job(status: JobStatus, extra: Partial<JobSummary> = {}): JobSummary {
@@ -50,4 +50,13 @@ test('every kind has an icon, a label and its colour role', () => {
   expect(statusKindColor('failed', theme)).toBe(theme.danger);
   // A palette without an accent-text colour uses its accent.
   expect(statusKindColor('running', resolveTheme('dark', 'dark', 'classic'))).toBe('#55AFFF');
+});
+
+test('a History verdict is labelled from the vocabulary, with the verdict as written', () => {
+  const label = (status: string) => historyStatusLabel(historyStatusKind(status), status);
+  expect(label('SUCCESS/ALL')).toBe('Completed · SUCCESS/ALL');
+  expect(label('WARNING/HEALTH')).toBe('Completed · WARNING/HEALTH');
+  expect(label('FAILURE/PAR')).toBe('Failed · FAILURE/PAR');
+  expect(label('DELETED/MANUAL')).toBe('DELETED/MANUAL');
+  expect(label('FAILURE_UNPACK')).toBe('Failed · FAILURE UNPACK');
 });

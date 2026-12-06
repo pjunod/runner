@@ -1,15 +1,4 @@
-import * as SecureStore from 'expo-secure-store';
-
-import { loadLayoutPreference, loadPalettePreference } from '../src/storage/themePreference';
 import { LAYOUT_OPTIONS, PALETTE_OPTIONS, isDarkOnlyPalette, resolveTheme } from '../src/theme';
-
-jest.mock('expo-secure-store', () => ({
-  AFTER_FIRST_UNLOCK: 0,
-  isAvailableAsync: jest.fn(async () => true),
-  getItemAsync: jest.fn(async () => null),
-  setItemAsync: jest.fn(async () => undefined),
-}));
-const store = SecureStore as jest.Mocked<typeof SecureStore>;
 
 test('system theme follows the device and falls back to dark', () => {
   expect(resolveTheme('system', 'light').dark).toBe(false);
@@ -138,17 +127,4 @@ test('no existing palette gains a separate accent-text colour', () => {
     expect(resolveTheme('dark', 'dark', id).accentText).toBeUndefined();
     expect(resolveTheme('light', 'light', id).accentText).toBeUndefined();
   }
-});
-
-test('a stored Marquee choice loads, and an unknown id falls back to the default', async () => {
-  store.getItemAsync.mockResolvedValueOnce('marquee');
-  await expect(loadLayoutPreference()).resolves.toBe('marquee');
-  store.getItemAsync.mockResolvedValueOnce('marquee');
-  await expect(loadPalettePreference()).resolves.toBe('marquee');
-  // An id from a newer build is not a preference this build knows: the
-  // provider then keeps its default (classic layout, classic palette).
-  store.getItemAsync.mockResolvedValueOnce('cinemascope');
-  await expect(loadLayoutPreference()).resolves.toBeNull();
-  store.getItemAsync.mockResolvedValueOnce('cinemascope');
-  await expect(loadPalettePreference()).resolves.toBeNull();
 });

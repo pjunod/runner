@@ -168,12 +168,16 @@ try {
     --cockpit-glass:var(--panel);--cockpit-strong:var(--bg);--cockpit-glow:rgba(207,118,67,.28);
     --cockpit-shadow:0 4px 14px rgba(0,0,0,.8);--on-accent:#160b06;
   }
+  /* marquee:begin — every rule from here to marquee:end belongs to Marquee
+     and must be anchored on its layout or palette (tests/ui_contrast_harness.js). */
   /* Marquee (docs/MARQUEE_DESIGN_CONTRACT.md §2), Runner's blue-violet accent.
      Contract roles onto the page's existing variables: bg→--bg,
      surface→--panel, raised→--panel2 and --track, border→--line,
      text→--ink, text-2→--ink2, text-3→--muted, danger→--bad. --accent is the
-     fill; --on-accent is text on it and --accent-text is the accent used as
-     text, both read only by Marquee rules (with --accent as their fallback).
+     fill and --accent-text the accent used as text (read by Marquee rules,
+     with --accent as the fallback). --on-accent is the contract's text on an
+     accent fill: no Marquee rule draws text on an accent fill yet, so none
+     reads it, but the harness measures it so the first one starts legible.
      The contrast harness (tests/ui_contrast_harness.js) parses these two
      blocks: keep one declaration per variable. */
   :root[data-palette="marquee"] {
@@ -186,6 +190,7 @@ try {
     --muted:#656A79;--line:#DCDFE5;--accent:#4F46E5;--on-accent:#FFFFFF;--accent-text:#4338CA;
     --ok:#18794E;--warn:#8A5A00;--bad:#C5312A;--track:#ECEEF2;--radius:8px;
   }
+  /* marquee:end */
   * { box-sizing: border-box; }
   /* `hidden` is a promise the page makes to itself, and the UA stylesheet
      backs it with `display: none` — which ANY class rule setting `display`
@@ -1061,10 +1066,11 @@ try {
     .queue-table .acts { justify-content: flex-start; }
   }
 
+  /* marquee:begin — anchored on the Marquee layout or palette, to marquee:end. */
   /* Marquee layout (docs/MARQUEE_DESIGN_CONTRACT.md §3-§5): structure only.
      Every rule is scoped to data-layout="marquee", reads only the variables
-     every palette defines (plus --accent-text/--on-accent with --accent as
-     the fallback), and is a container for the same DOM the other layouts
+     every palette defines (plus --accent-text, with --accent as the
+     fallback), and is a container for the same DOM the other layouts
      render: no element is added, moved or rewritten. Navigation is a
      sidebar from 1200 px, an icon rail from 840 px and a bottom bar below. */
   :root[data-layout="marquee"] {
@@ -1095,6 +1101,7 @@ try {
   :root[data-layout="marquee"] header h1::before { content: ""; flex: none; width: 10px; height: 10px;
     border-radius: 50%; background: var(--accent); }
   :root[data-layout="marquee"] header h1 .signal { display: none; }
+  :root[data-layout="marquee"] header h1::after { content: none; } /* one mark: not also a palette's ring */
   :root[data-layout="marquee"] header h1 .product { margin: 0; color: var(--ink); font-size: 18px; font-weight: 700;
     font-family: var(--font-ui); letter-spacing: 0; text-transform: none; }
 
@@ -1111,8 +1118,7 @@ try {
   :root[data-layout="marquee"] nav.tabs button[data-tab="probes"] { --mq-icon: var(--mq-i-probes); }
   :root[data-layout="marquee"] nav.tabs button[data-tab="logs"] { --mq-icon: var(--mq-i-logs); }
   :root[data-layout="marquee"] nav.tabs button[data-tab="settings"] { --mq-icon: var(--mq-i-settings); }
-  :root[data-layout="marquee"] nav.tabs button::before,
-  :root[data-layout="marquee"] .st::before { content: ""; background: currentColor;
+  :root[data-layout="marquee"] nav.tabs button::before { content: ""; background: currentColor;
     -webkit-mask: var(--mq-icon) center / contain no-repeat; mask: var(--mq-icon) center / contain no-repeat; }
   @media (min-width: 1200px) {
     :root[data-layout="marquee"] .wrap { padding-left: 264px; }
@@ -1123,32 +1129,44 @@ try {
     :root[data-layout="marquee"] header .badges { flex-direction: column; align-items: stretch; }
     :root[data-layout="marquee"] header .badge { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     :root[data-layout="marquee"] nav.tabs { position: fixed; left: 0; top: 72px; z-index: 40; width: 232px;
-      padding: 0 16px; flex-direction: column; gap: 2px; }
+      max-height: calc(100vh - 72px); overflow-y: auto; overscroll-behavior: contain;
+      padding: 0 16px; flex-direction: column; flex-wrap: nowrap; gap: 2px; }
+    :root[data-layout="marquee"] nav.tabs button { flex: none; }
     :root[data-layout="marquee"] nav.tabs button { height: 36px; padding: 0 12px; text-align: left; }
     :root[data-layout="marquee"] nav.tabs button::before { display: none; }
   }
   @media (min-width: 840px) and (max-width: 1199.98px) {
     :root[data-layout="marquee"] .wrap { padding: 24px 24px 48px 104px; }
+    /* The rail scrolls when the screen is shorter than its six
+       destinations (a landscape phone), so Settings is always reachable. */
     :root[data-layout="marquee"] nav.tabs { position: fixed; left: 0; top: 0; bottom: 0; z-index: 40; width: 80px;
-      padding: 16px 8px; flex-direction: column; gap: 4px; background: var(--panel);
-      border-right: 1px solid var(--line); }
-    :root[data-layout="marquee"] nav.tabs button { display: flex; flex-direction: column; align-items: center; gap: 4px;
+      padding: 16px 8px; flex-direction: column; flex-wrap: nowrap; gap: 4px; background: var(--panel);
+      border-right: 1px solid var(--line); overflow-y: auto; overscroll-behavior: contain; }
+    :root[data-layout="marquee"] nav.tabs button { flex: none; display: flex; flex-direction: column; align-items: center; gap: 4px;
       padding: 10px 2px 8px; font-size: 12px; }
     :root[data-layout="marquee"] nav.tabs button::before { width: 20px; height: 20px; }
   }
   @media (max-width: 839.98px) {
     :root[data-layout="marquee"] .wrap { padding: 16px 12px calc(var(--mq-bar) + 24px + env(safe-area-inset-bottom)); }
+    /* The bar is exactly --mq-bar tall (plus the safe area), so everything
+       placed above it (toasts, the Save bar, the Display sheet) sits flush. */
     :root[data-layout="marquee"] nav.tabs { position: fixed; left: 0; right: 0; bottom: 0; z-index: 45; gap: 2px;
+      height: calc(var(--mq-bar) + env(safe-area-inset-bottom));
       padding: 6px 6px calc(6px + env(safe-area-inset-bottom)); background: var(--panel);
       border-top: 1px solid var(--line); }
     :root[data-layout="marquee"] nav.tabs button { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column;
-      align-items: center; gap: 2px; padding: 6px 0; font-size: 11px; border-radius: 12px;
+      align-items: center; justify-content: center; gap: 2px; padding: 0; font-size: 11px; border-radius: 12px;
       overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     :root[data-layout="marquee"] nav.tabs button.active { color: var(--accent-text, var(--accent)); }
     :root[data-layout="marquee"] nav.tabs button::before { width: 20px; height: 20px; }
     :root[data-layout="marquee"] #toasts { bottom: calc(var(--mq-bar) + 12px + env(safe-area-inset-bottom)); }
     :root[data-layout="marquee"] .cfg-bar.sticky { bottom: calc(var(--mq-bar) + env(safe-area-inset-bottom)); }
-    :root[data-layout="marquee"] .display-menu { bottom: calc(var(--mq-bar) + 12px + env(safe-area-inset-bottom)); }
+    /* Below 840 px the bottom bar owns the screen's foot, so the Display
+       menu is a sheet above it at every width here, not only where the
+       base layouts switch to one (760 px). */
+    :root[data-layout="marquee"] .display-menu { position: fixed; left: 12px; right: 12px; top: auto; width: auto;
+      bottom: calc(var(--mq-bar) + 12px + env(safe-area-inset-bottom)); padding: 12px;
+      max-height: calc(100dvh - var(--mq-bar) - 24px - env(safe-area-inset-bottom)); overflow-y: auto; }
   }
 
   /* Status strip: the overview tiles become one card that stays in view
@@ -1156,8 +1174,21 @@ try {
   :root[data-layout="marquee"] .overview { margin: 0 0 16px; padding: 14px 20px; gap: 16px 32px;
     background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
   @media (min-width: 840px) {
-    :root[data-layout="marquee"] .overview { position: sticky; top: 0; z-index: 20; box-shadow: 0 -8px 0 0 var(--bg); }
     :root[data-layout="marquee"] .overview:not(.no-storage) { grid-template-columns: minmax(0, 1.1fr) minmax(300px, 1fr); }
+  }
+  /* Sticky only where the screen is tall enough to leave the queue most of
+     it: a landscape phone or a short window scrolls the strip away. Sticky
+     chrome never hides keyboard focus: the scroll padding is the measured
+     height of the strip at the top and of Settings' Save bar at the foot
+     (--mq-strip, --mq-save, set by trackMarqueeChrome), plus the bottom
+     bar below 840 px. */
+  :root[data-layout="marquee"] { scroll-padding-bottom: calc(var(--mq-save, 0px) + 16px); }
+  @media (min-width: 840px) and (min-height: 600px) {
+    :root[data-layout="marquee"] { scroll-padding-top: calc(var(--mq-strip, 0px) + 16px); }
+    :root[data-layout="marquee"] .overview { position: sticky; top: 0; z-index: 20; box-shadow: 0 -8px 0 0 var(--bg); }
+  }
+  @media (max-width: 839.98px) {
+    :root[data-layout="marquee"] { scroll-padding-bottom: calc(var(--mq-bar) + var(--mq-save, 0px) + 16px + env(safe-area-inset-bottom)); }
   }
   :root[data-layout="marquee"] .stats,
   :root[data-layout="marquee"] .overview.no-storage .stats { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 40px; }
@@ -1185,11 +1216,25 @@ try {
 
   /* Toolbar and controls: 32 px buttons, 8 px radii. */
   :root[data-layout="marquee"] .controls { margin: 0 0 16px; gap: 8px; }
+  /* Every button, disclosure and button-styled link meets the 24x24 px
+     pointer floor (design reference §2): the toolbar's `set` buttons, the
+     row move arrows, the detail's file disclosure and "download source"
+     were 19-23 px. (Checkboxes sit inside their labels, which are larger.) */
   :root[data-layout="marquee"] button { border-radius: 8px; font-weight: 500; }
+  :root[data-layout="marquee"] :is(button, summary, .btnlike) { min-width: 24px; min-height: 24px; }
+  :root[data-layout="marquee"] .btnlike { display: inline-flex; align-items: center; }
   :root[data-layout="marquee"] .controls > button { min-height: 32px; padding: 0 12px; }
   :root[data-layout="marquee"] input[type=number], :root[data-layout="marquee"] .display-settings > summary { border-radius: 8px; }
   :root[data-layout="marquee"] .display-settings > summary { padding: 5px 12px; font-size: 13px; }
   :root[data-layout="marquee"] .display-menu { border-radius: 12px; }
+  /* The menu hangs right-aligned under its summary, so the summary must end
+     a toolbar row: when the toolbar wraps, Display starts the next row and
+     a 230 px menu would hang off the left edge (or over the sidebar). An
+     auto margin keeps it at the row's end; on one row the spacer before it
+     already takes the free space, so nothing moves there. */
+  @media (min-width: 840px) {
+    :root[data-layout="marquee"] .display-settings { margin-left: auto; }
+  }
 
   /* Tables: cards with sentence-case headings, tabular figures, and row
      height from the density preference (a minimum: a row whose content
@@ -1199,7 +1244,6 @@ try {
     font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--ink2); }
   :root[data-layout="marquee"] :is(#history-body, #files-body, #probes-body) > tr:not(.detail-tr):not(.section-tr) > td {
     height: var(--mq-row); padding-top: var(--mq-pad); padding-bottom: var(--mq-pad); }
-  :root[data-layout="marquee"] .queue-table .queue-name .name { -webkit-line-clamp: 1; }
   :root[data-layout="marquee"] tr.section-tr > td.section { font-size: 12px; font-weight: 600; letter-spacing: 0;
     text-transform: none; color: var(--ink2); }
   :root[data-layout="marquee"] .sec-count { opacity: 1; color: var(--muted); }
@@ -1209,27 +1253,64 @@ try {
       flex-wrap: nowrap; justify-content: flex-end; }
     :root[data-layout="marquee"] #history-body > tr:not(.detail-tr) .acts button { white-space: nowrap; }
   }
+  /* One-line names only where the queue is a table (the hover title carries
+     the rest); the card layout below 1001 px keeps the base two lines,
+     since touch has no hover. */
   @container (min-width: 1001px) {
+    :root[data-layout="marquee"] .queue-table .queue-name .name { -webkit-line-clamp: 1; }
     :root[data-layout="marquee"] .queue-table .job-row > td { height: var(--mq-row); padding-top: var(--mq-pad);
       padding-bottom: var(--mq-pad); vertical-align: middle; }
   }
   :root[data-layout="marquee"] #queue-body tr.job-downloading { --job-accent: var(--accent); }
 
   /* Status badge: icon, label and colour together (design reference §5).
-     The label arrives upper-case; sentence case is presentation only. */
-  :root[data-layout="marquee"] .st { position: relative; padding: 0 0 0 20px; background: none; border-radius: 0;
-    font-size: 13px; font-weight: 600; letter-spacing: 0; line-height: 20px;
-    text-transform: lowercase; --mq-icon: var(--mq-i-queued); }
-  :root[data-layout="marquee"] .st::first-letter { text-transform: uppercase; }
-  :root[data-layout="marquee"] .st::before { position: absolute; left: 0; top: 3px; width: 14px; height: 14px; }
-  :root[data-layout="marquee"] .st.ok { --mq-icon: var(--mq-i-ok); }
-  :root[data-layout="marquee"] .st.warn { --mq-icon: var(--mq-i-stalled); }
-  :root[data-layout="marquee"] .st.bad { --mq-icon: var(--mq-i-failed); }
+     The label is shown exactly as the page writes it: .st also carries free
+     text (an error, a path, a file name), and CSS never changes the case of
+     data. The colour classes are shared by several statuses (ok is both
+     downloading and done; warn is paused, repairing and skipped), so an
+     icon comes only from a signal that names the status: the queue row's
+     section class (not while an action on it is still unconfirmed), the
+     history verdict, a finished file. Anything else gets no icon. Each
+     status rule sets the icon, --mq-mark (which turns it on) and room for it. */
+  :root[data-layout="marquee"] .st { position: relative; padding: 0; background: none; border-radius: 0;
+    font-size: 13px; font-weight: 600; letter-spacing: 0; line-height: 20px; }
+  :root[data-layout="marquee"] .st::before { content: var(--mq-mark, none); position: absolute; left: 0; top: 3px;
+    width: 14px; height: 14px; background: currentColor;
+    -webkit-mask: var(--mq-icon) center / contain no-repeat; mask: var(--mq-icon) center / contain no-repeat; }
   :root[data-layout="marquee"] .st.dim { color: var(--ink2); }
-  :root[data-layout="marquee"] #queue-body tr.active-job:not(.job-post_queued) .st:is(.ok, .dim) {
-    color: var(--accent-text, var(--accent)); --mq-icon: var(--mq-i-running); }
-  :root[data-layout="marquee"] #queue-body tr.job-paused .st.warn { color: var(--ink); --mq-icon: var(--mq-i-paused); }
-  :root[data-layout="marquee"] #queue-body tr.job-post_queued .st.warn { color: var(--ink2); --mq-icon: var(--mq-i-queued); }
+  :root[data-layout="marquee"] .st.bad { --mq-mark: ""; padding-left: 20px; --mq-icon: var(--mq-i-failed); }
+  :root[data-layout="marquee"] #queue-body tr.job-row.active-job:not(.job-post_queued):not(.pending) .st:not(.bad),
+  :root[data-layout="marquee"] #queue-body tr.job-row.active-job:not(.job-post_queued):not(.pending) + tr.detail-tr .jd-head > .st:not(.bad) {
+    --mq-mark: ""; padding-left: 20px; --mq-icon: var(--mq-i-running); }
+  :root[data-layout="marquee"] #queue-body tr.job-row.active-job:not(.job-post_queued):not(.pending) .st:is(.ok, .dim),
+  :root[data-layout="marquee"] #queue-body tr.job-row.active-job:not(.job-post_queued):not(.pending) + tr.detail-tr .jd-head > .st:is(.ok, .dim) {
+    color: var(--accent-text, var(--accent)); }
+  :root[data-layout="marquee"] #queue-body tr.job-row.job-paused:not(.pending) .st:not(.bad),
+  :root[data-layout="marquee"] #queue-body tr.job-row.job-paused:not(.pending) + tr.detail-tr .jd-head > .st:not(.bad) {
+    color: var(--ink); --mq-mark: ""; padding-left: 20px; --mq-icon: var(--mq-i-paused); }
+  :root[data-layout="marquee"] #queue-body tr.job-row.job-waiting:not(.pending) .st:not(.bad),
+  :root[data-layout="marquee"] #queue-body tr.job-row.job-waiting:not(.pending) + tr.detail-tr .jd-head > .st:not(.bad),
+  :root[data-layout="marquee"] #queue-body tr.job-row.job-post_queued:not(.pending) .st:not(.bad),
+  :root[data-layout="marquee"] #queue-body tr.job-row.job-post_queued:not(.pending) + tr.detail-tr .jd-head > .st:not(.bad) {
+    color: var(--ink2); --mq-mark: ""; padding-left: 20px; --mq-icon: var(--mq-i-queued); }
+  :root[data-layout="marquee"] #queue-body tr.job-row.job-completed:not(.pending) .st:not(.bad),
+  :root[data-layout="marquee"] #queue-body tr.job-row.job-completed:not(.pending) + tr.detail-tr .jd-head > .st:not(.bad),
+  :root[data-layout="marquee"] .jd-files .st.ok,
+  :root[data-layout="marquee"] #history-body > tr:not(.detail-tr) > td > .st.ok,
+  :root[data-layout="marquee"] #history-body > tr.detail-tr .jd-head > .st.ok { --mq-mark: ""; padding-left: 20px; --mq-icon: var(--mq-i-ok); }
+  :root[data-layout="marquee"] #history-body > tr:not(.detail-tr) > td > .st.warn,
+  :root[data-layout="marquee"] #history-body > tr.detail-tr .jd-head > .st.warn { --mq-mark: ""; padding-left: 20px; --mq-icon: var(--mq-i-stalled); }
+
+  /* Health: healthColor() writes an inline hsl() tuned for the older dark
+     palettes, which reads under 3:1 on Marquee's surfaces. Under Marquee
+     (layout or palette) the number is drawn in --ink and the health hue
+     moves to a dot beside it: `color` keeps the inline value, so the dot's
+     currentColor is still the health signal; only the glyph fill changes. */
+  :root:is([data-layout="marquee"], [data-palette="marquee"]) #queue-body .health[style*="color"] {
+    -webkit-text-fill-color: var(--ink); }
+  :root:is([data-layout="marquee"], [data-palette="marquee"]) #queue-body .health[style*="color"]::before {
+    content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%;
+    background: currentColor; vertical-align: 1px; }
 
   /* History, Files, Logs and Settings in the same language. */
   :root[data-layout="marquee"] #history-sync, :root[data-layout="marquee"] #logbox, :root[data-layout="marquee"] .cfg-card { border-radius: 12px; }
@@ -1250,6 +1331,7 @@ try {
     :root[data-layout="marquee"] .cfg-grid > label.chk { padding-top: 12px; }
     :root[data-layout="marquee"] .cfg-grid > label.chk > input { justify-self: end; }
   }
+  /* marquee:end */
 </style>
 </head>
 <body>
@@ -1751,6 +1833,32 @@ function displayMode(palette, appearance) {
   catch { return "dark"; }
 }
 let CURRENT_DISPLAY = null;
+// Marquee's sticky chrome is as tall as its content: the status strip has
+// a row per storage path, and Settings' Save bar carries its message. The
+// page's scroll padding follows their measured heights, so a control that
+// takes keyboard focus is scrolled clear of them, not under them (design
+// reference §2, WCAG 2.4.11). Only Marquee CSS reads --mq-strip and
+// --mq-save; leaving Marquee removes them.
+let chromeObserver = null;
+function trackMarqueeChrome(on) {
+  const root = document.documentElement;
+  if (!on) {
+    if (chromeObserver) {
+      chromeObserver.disconnect(); chromeObserver = null;
+      root.style.removeProperty("--mq-strip"); root.style.removeProperty("--mq-save");
+    }
+    return;
+  }
+  const strip = document.querySelector(".overview"), save = document.querySelector(".cfg-bar.sticky");
+  if (chromeObserver || !strip || !save || typeof ResizeObserver !== "function") return;
+  const px = (el) => Math.ceil(el.getBoundingClientRect().height) + "px";
+  chromeObserver = new ResizeObserver(() => {
+    root.style.setProperty("--mq-strip", px(strip));
+    root.style.setProperty("--mq-save", px(save));
+  });
+  chromeObserver.observe(strip);
+  chromeObserver.observe(save);
+}
 function applyDisplay(settings) {
   CURRENT_DISPLAY = settings;
   const root = document.documentElement;
@@ -1760,6 +1868,7 @@ function applyDisplay(settings) {
   root.dataset.mode = mode;
   root.dataset.density = settings.density;
   root.style.colorScheme = mode;
+  trackMarqueeChrome(settings.layout === "marquee");
   $("display-layout").value = settings.layout;
   $("display-density").value = settings.density;
   $("display-palette").value = settings.palette;

@@ -51,3 +51,17 @@ export function statusKindColor(kind: StatusKind, theme: Theme): string {
     case 'failed': return theme.danger;
   }
 }
+
+/** The Marquee label: the vocabulary's word, then the verdict as the daemon wrote it. */
+export function historyStatusLabel(kind: StatusKind | null, status: string): string {
+  const verdict = status.replaceAll('_', ' ');
+  return kind ? `${STATUS_VOCABULARY[kind].label} · ${verdict}` : verdict;
+}
+
+/** A History verdict in the vocabulary: the same three-way split HistoryView's statusStyle makes. */
+export function historyStatusKind(status: string): StatusKind | null {
+  const value = status.toLowerCase();
+  if (value.includes('fail')) return 'failed';
+  if (value.includes('delete')) return null;
+  return 'completed';
+}

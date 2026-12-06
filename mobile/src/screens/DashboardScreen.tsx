@@ -793,8 +793,10 @@ export function JobCard({
         ) : null}
         <View style={styles.jobMeta}>
           {marquee ? (
-            <View accessible accessibilityLabel={`Status: ${badge.label}`} style={styles.statusBadge}>
-              <Text style={[styles.statusBadgeIcon, { color: statusKindColor(kind, theme) }]}>{badge.icon}</Text>
+            // Part of the card's one button: not a focus stop of its own, and
+            // the glyph is not read (the label says the same thing).
+            <View style={styles.statusBadge}>
+              <Text accessibilityElementsHidden importantForAccessibility="no" style={[styles.statusBadgeIcon, { color: statusKindColor(kind, theme) }]}>{badge.icon}</Text>
               <Text style={[styles.statusBadgeLabel, { color: statusKindColor(kind, theme) }]}>{badge.label}</Text>
             </View>
           ) : null}
