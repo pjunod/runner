@@ -1148,7 +1148,12 @@ try {
     :root[data-layout="marquee"] nav.tabs button::before { width: 20px; height: 20px; }
     :root[data-layout="marquee"] #toasts { bottom: calc(var(--mq-bar) + 12px + env(safe-area-inset-bottom)); }
     :root[data-layout="marquee"] .cfg-bar.sticky { bottom: calc(var(--mq-bar) + env(safe-area-inset-bottom)); }
-    :root[data-layout="marquee"] .display-menu { bottom: calc(var(--mq-bar) + 12px + env(safe-area-inset-bottom)); }
+    /* Below 840 px the bottom bar owns the screen's foot, so the Display
+       menu is a sheet above it at every width here, not only where the
+       base layouts switch to one (760 px). */
+    :root[data-layout="marquee"] .display-menu { position: fixed; left: 12px; right: 12px; top: auto; width: auto;
+      bottom: calc(var(--mq-bar) + 12px + env(safe-area-inset-bottom)); padding: 12px;
+      max-height: calc(100dvh - var(--mq-bar) - 24px - env(safe-area-inset-bottom)); overflow-y: auto; }
   }
 
   /* Status strip: the overview tiles become one card that stays in view
@@ -1190,6 +1195,14 @@ try {
   :root[data-layout="marquee"] input[type=number], :root[data-layout="marquee"] .display-settings > summary { border-radius: 8px; }
   :root[data-layout="marquee"] .display-settings > summary { padding: 5px 12px; font-size: 13px; }
   :root[data-layout="marquee"] .display-menu { border-radius: 12px; }
+  /* The menu hangs right-aligned under its summary, so the summary must end
+     a toolbar row: when the toolbar wraps, Display starts the next row and
+     a 230 px menu would hang off the left edge (or over the sidebar). An
+     auto margin keeps it at the row's end; on one row the spacer before it
+     already takes the free space, so nothing moves there. */
+  @media (min-width: 840px) {
+    :root[data-layout="marquee"] .display-settings { margin-left: auto; }
+  }
 
   /* Tables: cards with sentence-case headings, tabular figures, and row
      height from the density preference (a minimum: a row whose content
