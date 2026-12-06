@@ -13,7 +13,7 @@ import { NzbdClient } from '../api/client';
 import { formatBytes } from '../api/format';
 import { ConnectionConfig, HistoryEntry, HistoryPage } from '../api/types';
 import { Theme, useLayout, useTheme } from '../theme';
-import { STATUS_VOCABULARY, StatusKind, statusKindColor } from '../statusVocabulary';
+import { STATUS_VOCABULARY, historyStatusKind, historyStatusLabel, statusKindColor } from '../statusVocabulary';
 import { FailureKeepControl } from '../components/FailureKeepControl';
 import { DeliveryLifecyclePanel } from '../components/DeliveryLifecyclePanel';
 import { deliveryReference } from '../deliveryTiming';
@@ -156,14 +156,17 @@ function HistoryCard({
           </Text>
           {marquee ? (
             // Marquee: icon + label + colour on the card surface (design
-            // reference §5). A deleted entry is not in the vocabulary, so it
-            // keeps its own word with a neutral mark.
-            <View accessible accessibilityLabel={`Status: ${entry.status.replaceAll('_', ' ')}`} style={styles.statusBadge}>
-              <Text style={[styles.statusBadgeText, { color: kind ? statusKindColor(kind, theme) : theme.textMuted }]}>
+            // reference §5). The label is the vocabulary's word followed by
+            // the daemon's verdict as written; a deleted entry is not in the
+            // vocabulary, so it keeps only its own word with a neutral mark.
+            // Part of the card's one button: no focus stop of its own, and
+            // the glyph is not read.
+            <View style={styles.statusBadge}>
+              <Text accessibilityElementsHidden importantForAccessibility="no" style={[styles.statusBadgeText, { color: kind ? statusKindColor(kind, theme) : theme.textMuted }]}>
                 {kind ? STATUS_VOCABULARY[kind].icon : '\u2298'}
               </Text>
               <Text style={[styles.statusBadgeText, { color: kind ? statusKindColor(kind, theme) : theme.textMuted }]}>
-                {entry.status.replaceAll('_', ' ')}
+                {historyStatusLabel(kind, entry.status)}
               </Text>
             </View>
           ) : (
@@ -230,14 +233,6 @@ function formatTimestamp(unix: number): string {
   return new Date(unix * 1000).toLocaleString();
 }
 
-/** The same three-way split as statusStyle, in the suite vocabulary. */
-function historyStatusKind(status: string): StatusKind | null {
-  const value = status.toLowerCase();
-  if (value.includes('fail')) return 'failed';
-  if (value.includes('delete')) return null;
-  return 'completed';
-}
-
 function statusStyle(status: string, styles: ReturnType<typeof makeStyles>) {
   const value = status.toLowerCase();
   if (value.includes('fail')) return styles.statusError;
@@ -265,7 +260,7 @@ const makeStyles = (theme: Theme) =>
     statusError: { color: theme.danger, backgroundColor: theme.dangerSoft },
     statusMuted: { color: theme.textMuted, backgroundColor: theme.panelAlt },
     statusBadge: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingTop: 2 },
-    statusBadgeText: { fontSize: 12, fontWeight: '600', textTransform: 'capitalize' },
+    statusBadgeText: { fontSize: 12, fontWeight: '600' },
     meta: { flexDirection: 'row', flexWrap: 'wrap', gap: 9 },
     metaText: { color: theme.textMuted, fontSize: 11, fontVariant: ['tabular-nums'] },
     details: { padding: 13, paddingTop: 0, gap: 8 },

@@ -37,8 +37,8 @@ function card(j: JobSummary) {
     onToggle={jest.fn()} onAction={jest.fn()} onDelete={jest.fn()} onPriorityChange={jest.fn()} onSeedOptions={jest.fn()}
     movable={false} sectionKey={queueSectionKey(j)} sectionLabel="Test" styles={styles} tone={{ accent: theme.accent, background: 'rgba(1, 2, 3, 0.1)' }} />;
 }
-const badges = () => tree.root.findAll((n: any) => typeof n.props.accessibilityLabel === 'string' && n.props.accessibilityLabel.startsWith('Status: ') && n.props.accessible);
 const flat = (style: any) => StyleSheet.flatten(typeof style === 'function' ? style({ pressed: false }) : style);
+const badges = () => tree.root.findAll((n: any) => typeof n.type === 'string' && n.props.style === styles.statusBadge);
 
 test.each([
   ['queued', 'Queued', theme.textMuted],
@@ -51,11 +51,16 @@ test.each([
   mockLayout = 'marquee';
   await act(async () => { tree = create(card(job(1, status))); });
   const [badge] = badges();
-  expect(badge.props.accessibilityLabel).toBe(`Status: ${label}`);
   const parts = badge.findAllByType(Text);
   expect(parts).toHaveLength(2);
   expect(parts[1].props.children).toBe(label);
   for (const part of parts) expect(flat(part.props.style).color).toBe(color);
+  // One combined label: the badge is part of the card's button, not a stop
+  // of its own, and its glyph is not read on either platform.
+  const host = (n: any) => typeof n.type === 'string';
+  const [button] = tree.root.findAll((n: any) => host(n) && n.props.accessibilityRole === 'button' && n.findAll((m: any) => m === badge).length);
+  expect(button.findAll((n: any) => host(n) && n !== button && n.props.accessible === true)).toHaveLength(0);
+  expect(parts[0].props).toMatchObject({ accessibilityElementsHidden: true, importantForAccessibility: 'no' });
 });
 
 test('Marquee cards sit on the surface colour; the default layout keeps the section tint and shows no badge', async () => {
