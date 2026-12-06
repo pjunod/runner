@@ -1,0 +1,119 @@
+import React from 'react';
+import { StyleSheet, Text } from 'react-native';
+import { DashboardScreen, JobCard, makeStyles } from '../src/screens/DashboardScreen';
+import { ActionButton } from '../src/components/ActionButton';
+import { useNzbd } from '../src/hooks/useNzbd';
+import { LayoutPreference, resolveTheme } from '../src/theme';
+import { JobSummary } from '../src/api/types';
+import { queueSectionKey } from '../src/queueSections';
+const { act, create } = require('react-test-renderer');
+
+// The Marquee layout is presentation only: these tests pin what it changes
+// (tab bar container, status badges, primary buttons) and that the default
+// layout renders none of it.
+
+let mockLayout: LayoutPreference = 'classic';
+jest.mock('../src/hooks/useNzbd');
+jest.mock('expo-secure-store', () => ({ isAvailableAsync: jest.fn(async () => false), getItemAsync: jest.fn(), setItemAsync: jest.fn() }));
+jest.mock('../src/theme', () => {
+  const actual = jest.requireActual('../src/theme');
+  return { ...actual,
+    useTheme: () => actual.resolveTheme('dark', 'dark', 'marquee'),
+    useLayout: () => mockLayout,
+    useDisplayPreferences: () => ({ layout: mockLayout, preference: 'dark', palette: 'marquee', setLayout: jest.fn(), setPreference: jest.fn(), setPalette: jest.fn() }) };
+});
+jest.mock('react-native-safe-area-context', () => ({ SafeAreaView: require('react-native').View }));
+
+const theme = resolveTheme('dark', 'dark', 'marquee');
+const styles = makeStyles(theme);
+let tree: any;
+afterEach(async () => { if (tree) await act(async () => tree.unmount()); tree = undefined; mockLayout = 'classic'; });
+
+function job(id: number, status: JobSummary['status'], extra: Partial<JobSummary> = {}): JobSummary {
+  return { id, name: `Job ${id}`, status, size_bytes: 1000, downloaded_bytes: 400, total_articles: 10, done_articles: 4, rate_bps: 0, ...extra } as JobSummary;
+}
+function card(j: JobSummary) {
+  return <JobCard job={j} index={0} total={1} expanded={false} busy={false}
+    onToggle={jest.fn()} onAction={jest.fn()} onDelete={jest.fn()} onPriorityChange={jest.fn()} onSeedOptions={jest.fn()}
+    movable={false} sectionKey={queueSectionKey(j)} sectionLabel="Test" styles={styles} tone={{ accent: theme.accent, background: 'rgba(1, 2, 3, 0.1)' }} />;
+}
+const badges = () => tree.root.findAll((n: any) => typeof n.props.accessibilityLabel === 'string' && n.props.accessibilityLabel.startsWith('Status: ') && n.props.accessible);
+const flat = (style: any) => StyleSheet.flatten(typeof style === 'function' ? style({ pressed: false }) : style);
+
+test.each([
+  ['queued', 'Queued', theme.textMuted],
+  ['downloading', 'Running', '#A5A8FF'],
+  ['paused', 'Paused', theme.text],
+  ['completed', 'Completed', theme.success],
+  ['held', 'Stalled', theme.warning],
+  ['failed', 'Failed', theme.danger],
+] as const)('a %s job leads with the %s badge under Marquee', async (status, label, color) => {
+  mockLayout = 'marquee';
+  await act(async () => { tree = create(card(job(1, status))); });
+  const [badge] = badges();
+  expect(badge.props.accessibilityLabel).toBe(`Status: ${label}`);
+  const parts = badge.findAllByType(Text);
+  expect(parts).toHaveLength(2);
+  expect(parts[1].props.children).toBe(label);
+  for (const part of parts) expect(flat(part.props.style).color).toBe(color);
+});
+
+test('Marquee cards sit on the surface colour; the default layout keeps the section tint and shows no badge', async () => {
+  mockLayout = 'marquee';
+  await act(async () => { tree = create(card(job(1, 'downloading'))); });
+  expect(flat(tree.root.findAll((n: any) => n.props.style && flat(n.props.style)?.borderLeftWidth === 3)[0].props.style).backgroundColor).toBe(theme.panel);
+  await act(async () => tree.unmount());
+  mockLayout = 'classic';
+  await act(async () => { tree = create(card(job(1, 'downloading'))); });
+  expect(badges()).toHaveLength(0);
+  expect(flat(tree.root.findAll((n: any) => n.props.style && flat(n.props.style)?.borderLeftWidth === 3)[0].props.style).backgroundColor).toBe('rgba(1, 2, 3, 0.1)');
+});
+
+async function renderDashboard() {
+  (useNzbd as jest.Mock).mockImplementation(() => ({ snapshot: { jobs: [job(1, 'downloading')], status: null }, connectionState: 'live', busyKey: null }));
+  const props = { config: { baseUrl: 'http://test', username: '', password: '', token: '' }, onEditConnection: jest.fn() };
+  await act(async () => { tree = create(<DashboardScreen {...props} />); });
+}
+
+test('on a phone the Marquee tab bar is a floating pill below the content, with 48 pt tabs', async () => {
+  mockLayout = 'marquee';
+  await renderDashboard();
+  const tablist = tree.root.find((n: any) => n.props.accessibilityRole === 'tablist');
+  const bar = flat(tablist.props.style);
+  expect(bar).toMatchObject({ borderRadius: 999, backgroundColor: theme.panel, borderColor: theme.border, marginHorizontal: 16 });
+  // The bar is the last thing in the screen before the add sheet, below the queue.
+  const order = tree.root.findAll((n: any) => n.props.accessibilityRole === 'tablist' || typeof n.props.refreshControl !== 'undefined', { deep: true });
+  expect(order[order.length - 1].props.accessibilityRole).toBe('tablist');
+  const tabs = tablist.findAll((n: any) => n.props.accessibilityRole === 'tab' && typeof n.props.onPress === 'function');
+  expect(tabs).toHaveLength(3);
+  for (const tab of tabs) expect(flat(tab.props.style).minHeight).toBeGreaterThanOrEqual(44);
+  const selected = tabs.find((tab: any) => tab.props.accessibilityState.selected);
+  expect(flat(selected.props.style).backgroundColor).toBe(theme.panelAlt);
+  expect(flat(selected.findByType(Text).props.style).color).toBe('#A5A8FF');
+});
+
+test('the default layout keeps its top tab strip', async () => {
+  await renderDashboard();
+  const tablist = tree.root.find((n: any) => n.props.accessibilityRole === 'tablist');
+  expect(flat(tablist.props.style).borderRadius).toBeUndefined();
+  const order = tree.root.findAll((n: any) => n.props.accessibilityRole === 'tablist' || typeof n.props.refreshControl !== 'undefined', { deep: true });
+  expect(order[0].props.accessibilityRole).toBe('tablist');
+});
+
+test('under Marquee a full-size primary button spans the width; compact and secondary buttons do not change', async () => {
+  mockLayout = 'marquee';
+  await act(async () => { tree = create(<>
+    <ActionButton label="Primary" onPress={jest.fn()} variant="primary" />
+    <ActionButton compact label="Compact" onPress={jest.fn()} variant="primary" />
+    <ActionButton label="Secondary" onPress={jest.fn()} />
+  </>); });
+  const style = (label: string) => flat(tree.root.find((n: any) => n.props?.accessibilityLabel === label && typeof n.props?.onPress === 'function').props.style);
+  expect(style('Primary')).toMatchObject({ alignSelf: 'stretch', minHeight: 48, borderRadius: 8, backgroundColor: theme.accent });
+  expect(style('Compact').alignSelf).toBeUndefined();
+  expect(style('Secondary').alignSelf).toBeUndefined();
+  await act(async () => tree.unmount());
+  mockLayout = 'classic';
+  await act(async () => { tree = create(<ActionButton label="Primary" onPress={jest.fn()} variant="primary" />); });
+  expect(style('Primary').alignSelf).toBeUndefined();
+  expect(style('Primary').borderRadius).toBe(12);
+});

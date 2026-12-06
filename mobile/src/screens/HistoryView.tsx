@@ -12,7 +12,8 @@ import {
 import { NzbdClient } from '../api/client';
 import { formatBytes } from '../api/format';
 import { ConnectionConfig, HistoryEntry, HistoryPage } from '../api/types';
-import { Theme, useTheme } from '../theme';
+import { Theme, useLayout, useTheme } from '../theme';
+import { STATUS_VOCABULARY, StatusKind, statusKindColor } from '../statusVocabulary';
 import { FailureKeepControl } from '../components/FailureKeepControl';
 import { DeliveryLifecyclePanel } from '../components/DeliveryLifecyclePanel';
 import { deliveryReference } from '../deliveryTiming';
@@ -138,8 +139,11 @@ function HistoryCard({
   styles: ReturnType<typeof makeStyles>;
 }) {
   const record = entry.record;
+  const theme = useTheme();
+  const marquee = useLayout() === 'marquee';
+  const kind = historyStatusKind(entry.status);
   return (
-    <View style={[styles.card, expanded && styles.cardExpanded]}>
+    <View style={[styles.card, marquee && styles.cardMarquee, expanded && styles.cardExpanded]}>
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded }}
@@ -150,9 +154,23 @@ function HistoryCard({
           <Text numberOfLines={2} style={styles.name}>
             {entry.name}
           </Text>
-          <Text style={[styles.status, statusStyle(entry.status, styles)]}>
-            {entry.status.replaceAll('_', ' ')}
-          </Text>
+          {marquee ? (
+            // Marquee: icon + label + colour on the card surface (design
+            // reference §5). A deleted entry is not in the vocabulary, so it
+            // keeps its own word with a neutral mark.
+            <View accessible accessibilityLabel={`Status: ${entry.status.replaceAll('_', ' ')}`} style={styles.statusBadge}>
+              <Text style={[styles.statusBadgeText, { color: kind ? statusKindColor(kind, theme) : theme.textMuted }]}>
+                {kind ? STATUS_VOCABULARY[kind].icon : '\u2298'}
+              </Text>
+              <Text style={[styles.statusBadgeText, { color: kind ? statusKindColor(kind, theme) : theme.textMuted }]}>
+                {entry.status.replaceAll('_', ' ')}
+              </Text>
+            </View>
+          ) : (
+            <Text style={[styles.status, statusStyle(entry.status, styles)]}>
+              {entry.status.replaceAll('_', ' ')}
+            </Text>
+          )}
         </View>
         <View style={styles.meta}>
           <Text style={styles.metaText}>{formatBytes(entry.size)}</Text>
@@ -212,6 +230,14 @@ function formatTimestamp(unix: number): string {
   return new Date(unix * 1000).toLocaleString();
 }
 
+/** The same three-way split as statusStyle, in the suite vocabulary. */
+function historyStatusKind(status: string): StatusKind | null {
+  const value = status.toLowerCase();
+  if (value.includes('fail')) return 'failed';
+  if (value.includes('delete')) return null;
+  return 'completed';
+}
+
 function statusStyle(status: string, styles: ReturnType<typeof makeStyles>) {
   const value = status.toLowerCase();
   if (value.includes('fail')) return styles.statusError;
@@ -229,6 +255,7 @@ const makeStyles = (theme: Theme) =>
     list: { gap: 9 },
     card: { borderRadius: 16, borderWidth: 1, borderColor: theme.border, backgroundColor: theme.panel, overflow: 'hidden' },
     cardExpanded: { borderColor: theme.accent },
+    cardMarquee: { borderRadius: 12 },
     cardMain: { padding: 14, gap: 9 },
     pressed: { opacity: 0.72 },
     topline: { flexDirection: 'row', alignItems: 'flex-start', gap: 12 },
@@ -237,6 +264,8 @@ const makeStyles = (theme: Theme) =>
     statusOk: { color: theme.success, backgroundColor: theme.accentSoft },
     statusError: { color: theme.danger, backgroundColor: theme.dangerSoft },
     statusMuted: { color: theme.textMuted, backgroundColor: theme.panelAlt },
+    statusBadge: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingTop: 2 },
+    statusBadgeText: { fontSize: 12, fontWeight: '600', textTransform: 'capitalize' },
     meta: { flexDirection: 'row', flexWrap: 'wrap', gap: 9 },
     metaText: { color: theme.textMuted, fontSize: 11, fontVariant: ['tabular-nums'] },
     details: { padding: 13, paddingTop: 0, gap: 8 },
