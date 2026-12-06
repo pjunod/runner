@@ -4,18 +4,17 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Runner queue</title>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
 <style>
-body{margin:0;font-family:Inter,system-ui,sans-serif;--bg:#0E0F13;--surface:#16181D;--raised:#1F2128;--border:#2D3039;--text:#EEEFF2;--text2:#B0B3BC;--text3:#8A8E99;--accent:#8B8FF5;--accent-text:#A5A8FF;--on-accent:#0E0F13;--ok:#4CC38A;--warn:#F0B429;--bad:#F2766B}
+body{margin:0;--font:system-ui,-apple-system,"Segoe UI",sans-serif;font-family:var(--font);--bg:#0E0F13;--surface:#16181D;--raised:#1F2128;--border:#2D3039;--text:#EEEFF2;--text2:#B0B3BC;--text3:#8A8E99;--accent:#8B8FF5;--accent-text:#A5A8FF;--on-accent:#0E0F13;--ok:#4CC38A;--warn:#F0B429;--bad:#F2766B}
 .t-light{--bg:#F7F8FA;--surface:#FFFFFF;--raised:#ECEEF2;--border:#DCDFE5;--text:#1B1D23;--text2:#555A66;--text3:#656A79;--accent:#4F46E5;--accent-text:#4338CA;--on-accent:#FFFFFF;--ok:#18794E;--warn:#8A5A00;--bad:#C5312A}
 a{color:var(--accent-text)}a:hover{color:var(--text)}
-.nav{display:flex;align-items:center;justify-content:space-between;height:36px;padding:0 12px;border-radius:8px;border:0;background:none;color:var(--text2);font:500 14px Inter,sans-serif}
+.nav{display:flex;align-items:center;justify-content:space-between;height:36px;padding:0 12px;border-radius:8px;border:0;background:none;color:var(--text2);font:500 14px var(--font)}
 .nav.on{background:var(--raised);color:var(--text);font-weight:600}
 th{padding:0 12px;height:40px;text-align:left;font-size:12px;font-weight:600;color:var(--text2);white-space:nowrap}
 td{padding:0 12px;font-size:14px;border-top:1px solid var(--border);white-space:nowrap;font-variant-numeric:tabular-nums}
 .r{text-align:right}
 .card{border:1px solid var(--border);border-radius:12px;background:var(--surface)}
-.btn{height:32px;padding:0 12px;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--text);font:500 13px Inter,sans-serif}
+.btn{height:32px;padding:0 12px;border-radius:8px;border:1px solid var(--border);background:var(--surface);color:var(--text);font:500 13px var(--font)}
 .stat{display:flex;flex-direction:column;gap:2px}
 .k{font-size:12px;color:var(--text2)}
 .v{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums}
@@ -39,7 +38,7 @@ input[type=checkbox]{width:16px;height:16px;accent-color:var(--accent);margin:0;
 <div class="stat"><span class="k">Remaining</span><span class="v">96.4 GB · about 38 min</span></div>
 <div class="stat"><span class="k">Free disk</span><span class="v">1.8 TB</span></div>
 <div class="stat"><span class="k">Servers</span><span class="v" style="display: flex; align-items: center; gap: 6px; color: var(--ok)"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg>Connected</span></div>
-<div style="margin-left: auto; display: flex; flex-wrap: wrap; gap: 8px"><label class="btn" style="display: flex; align-items: center; gap: 8px">Limit<select aria-label="Speed limit" style="border: 0; background: none; color: var(--text); font: 600 13px Inter, sans-serif"><option>Unlimited</option><option>20 MB/s</option></select></label><button class="btn">Pause all</button></div>
+<div style="margin-left: auto; display: flex; flex-wrap: wrap; gap: 8px"><label class="btn" style="display: flex; align-items: center; gap: 8px">Limit<select aria-label="Speed limit" style="border: 0; background: none; color: var(--text); font: 600 13px var(--font)"><option>Unlimited</option><option>20 MB/s</option></select></label><button class="btn">Pause all</button></div>
 </section>
 <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 12px; min-height: 40px">
 <h1 style="margin: 0; font-size: 24px; font-weight: 700">Queue</h1>
@@ -112,7 +111,7 @@ input[type=checkbox]{width:16px;height:16px;accent-color:var(--accent);margin:0;
 </tbody>
 </table>
 </div>
-<div style="font-size: 13px; color: var(--text2)">7 items · sizes in GB, speeds in MB/s · <kbd style="font: 500 12px Inter, sans-serif; border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px">?</kbd> keyboard shortcuts</div>
+<div style="font-size: 13px; color: var(--text2)">7 items · sizes in GB, speeds in MB/s · <kbd style="font: 500 12px var(--font); border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px">?</kbd> keyboard shortcuts</div>
 </main>
 </div>
 </body>
