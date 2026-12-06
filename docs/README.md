@@ -52,6 +52,9 @@ status page is [`STATUS.md`](../STATUS.md) at the repository root.
 | [IO_EFFICIENCY_AUDIT.md](IO_EFFICIENCY_AUDIT.md) | Redundant I/O audit (follow-ups open) |
 | [UI_V2_PLAN.md](UI_V2_PLAN.md) | Web UI v2 and the rendering laws its DOM test enforces |
 | [MOBILE_QUEUE_PARITY_PLAN.md](MOBILE_QUEUE_PARITY_PLAN.md) | Torrent grouping in the mobile queue |
+| [UI_DESIGN_REFERENCE.md](UI_DESIGN_REFERENCE.md) | The standing UI rules and pre-merge checklist every screen in the suite is held to |
+| [MARQUEE_DESIGN_CONTRACT.md](MARQUEE_DESIGN_CONTRACT.md) | The Marquee layout and palette: identifiers, exact colours, navigation, components and screens; shared with Cinema and Curator |
+| [MARQUEE_UI_PLAN.md](MARQUEE_UI_PLAN.md) | Building Marquee in Runner: file ownership, progress and decisions |
 | [MOBILE_REVIEW.md](MOBILE_REVIEW.md) | Mobile app review and its open punch list |
 
 ## Archive
