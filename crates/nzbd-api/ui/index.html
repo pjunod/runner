@@ -1228,7 +1228,6 @@ try {
     font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--ink2); }
   :root[data-layout="marquee"] :is(#history-body, #files-body, #probes-body) > tr:not(.detail-tr):not(.section-tr) > td {
     height: var(--mq-row); padding-top: var(--mq-pad); padding-bottom: var(--mq-pad); }
-  :root[data-layout="marquee"] .queue-table .queue-name .name { -webkit-line-clamp: 1; }
   :root[data-layout="marquee"] tr.section-tr > td.section { font-size: 12px; font-weight: 600; letter-spacing: 0;
     text-transform: none; color: var(--ink2); }
   :root[data-layout="marquee"] .sec-count { opacity: 1; color: var(--muted); }
@@ -1238,7 +1237,11 @@ try {
       flex-wrap: nowrap; justify-content: flex-end; }
     :root[data-layout="marquee"] #history-body > tr:not(.detail-tr) .acts button { white-space: nowrap; }
   }
+  /* One-line names only where the queue is a table (the hover title carries
+     the rest); the card layout below 1001 px keeps the base two lines,
+     since touch has no hover. */
   @container (min-width: 1001px) {
+    :root[data-layout="marquee"] .queue-table .queue-name .name { -webkit-line-clamp: 1; }
     :root[data-layout="marquee"] .queue-table .job-row > td { height: var(--mq-row); padding-top: var(--mq-pad);
       padding-bottom: var(--mq-pad); vertical-align: middle; }
   }
