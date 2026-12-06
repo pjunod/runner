@@ -26,7 +26,7 @@ web view and no service in between your device and the daemon.
 | Logs | Shows the recent system and job log, refreshes every 4 seconds, and can include per-file detail |
 | Providers | Shows the live rate and blocked state of every configured news server |
 | Authentication | Basic username/password or bearer token, stored in iOS Keychain or Android Keystore |
-| Display | Classic/Plex/Theater navigation, ten color schemes, and independent Auto/Light/Dark appearance, stored on the device |
+| Display | Classic/Plex/Theater/Marquee navigation, fifteen color schemes including Marquee, and independent Auto/Light/Dark appearance, stored on the device |
 
 The installed build's version must change for a phone to take a new build,
 and device builds read it from the committed native projects
@@ -234,14 +234,40 @@ color scheme, and appearance are separate choices:
 - **Classic** is the native layout nzbd shipped before the selector and stays
   the default. **Plex** pins the navigation strip on wide screens and moves it
   to the bottom on phones. **Theater** turns the primary tabs into a wide top
-  deck.
+  deck. **Marquee** is a trial of the suite's shared design (see below).
 - **Color scheme** offers Classic, Terminal, noirr, Amber, Giallo, Silver,
-  Void, VHS, Paper, and Tide. Classic keeps the previous native colors.
+  Void, VHS, Paper, Tide, Panoptic, Redline, Burnt Pumpkin, Copper, and
+  Marquee. Classic keeps the previous native colors.
 - **Appearance** defaults to Auto, follows the device, and can be held on
-  Light or Dark. Void and VHS are midnight-only, so they remain dark even if
-  Light is selected.
+  Light or Dark. Void, VHS, Panoptic, Redline, Burnt Pumpkin, and Copper are
+  midnight-only, so they remain dark even if Light is selected.
 
-All three settings are stored in iOS Keychain or Android Keystore. Existing
+### Marquee
+
+Marquee is the layout and palette from the
+[Marquee design contract](MARQUEE_DESIGN_CONTRACT.md), added as a choice so it
+can be tried and switched back from. Layout and palette stay independent:
+Marquee navigation works with any color scheme, and the Marquee colors work
+with any layout. Choosing another option restores it at once, with no restart.
+
+| Choice | What changes |
+|---|---|
+| Marquee layout, phone | Queue · History · Logs sit in a floating pill at the bottom; the selected tab is on the raised surface in the accent text color. Tabs are at least 48 pt tall |
+| Marquee layout, wide screen (820 pt and up) | The same pill, centred at the top |
+| Marquee layout, queue | Every job card leads with a status badge — icon, label and color — from the suite vocabulary: Queued, Running, Paused, Completed, Stalled (held work, a torrent waiting for disk space), Failed. The job's own wording follows when it adds something. The badge is part of the card's one button for screen readers, not a stop of its own, and its glyph is not read. Cards sit on the surface color with the section stripe kept at the left edge |
+| Marquee layout, History | The status pill becomes an icon and label in the status color: the vocabulary's word, then the daemon's verdict as written (`Completed · SUCCESS/ALL`, `Failed · FAILURE/PAR`); a deleted entry keeps only its own word |
+| Marquee layout, primary actions | Add a download, Add to queue and Save policy become full-width accent buttons, 48 pt tall. Connect gets the same height and shape but keeps its half of the row it shares with Test connection. The compact header buttons keep their size |
+| Marquee palette | Blue-violet accent on blue-tinted neutrals, in light and dark, with the contract's exact values |
+
+The Marquee palette's soft fills in light mode (the notice and error banners,
+History's completed pill) are 7% tints rather than the 14% the other schemes
+use, so status text on them still reaches 4.5:1. A unit test
+(`mobile/__tests__/marquee-contrast-test.ts`) measures every text-on-surface
+pair the app draws with the Marquee palette, in both modes, against WCAG 2.2.
+
+All three settings are stored in iOS Keychain or Android Keystore. A stored
+choice this build does not recognise, such as one written by a newer build,
+is ignored and the default applies. Existing
 theme choices migrate through the original `nzbd.theme.v1` key; an upgrade
 therefore changes neither appearance nor navigation until you choose a new
 option.

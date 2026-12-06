@@ -17,20 +17,23 @@
 // Paint the saved display before CSS arrives. Classic is the UI nzbd shipped
 // before layout choices and is intentionally the fallback for every bad value.
 try {
-  var nzbdLayouts = ["classic", "plex", "theater"];
-  var nzbdPalettes = ["classic", "terminal", "noirr", "amber", "giallo", "silver", "void", "vhs", "paper", "tide", "panoptic", "redline", "panovic", "copper"];
+  var nzbdLayouts = ["classic", "plex", "theater", "marquee"];
+  var nzbdPalettes = ["classic", "terminal", "noirr", "amber", "giallo", "silver", "void", "vhs", "paper", "tide", "panoptic", "redline", "panovic", "copper", "marquee"];
   var nzbdLayout = localStorage.getItem("nzbd-layout") || "classic";
   var nzbdPalette = localStorage.getItem("nzbd-palette") || "classic";
   var nzbdAppearance = localStorage.getItem("nzbd-theme") || "auto";
+  var nzbdDensity = localStorage.getItem("nzbd-density") || "default";
   if (!nzbdLayouts.includes(nzbdLayout)) nzbdLayout = "classic";
   if (!nzbdPalettes.includes(nzbdPalette)) nzbdPalette = "classic";
   if (!["auto", "light", "dark"].includes(nzbdAppearance)) nzbdAppearance = "auto";
+  if (!["compact", "default", "comfortable"].includes(nzbdDensity)) nzbdDensity = "default";
   var nzbdDarkOnly = nzbdPalette === "void" || nzbdPalette === "vhs" || nzbdPalette === "panoptic" || nzbdPalette === "redline" || nzbdPalette === "panovic" || nzbdPalette === "copper";
   var nzbdSystemLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
   var nzbdMode = nzbdDarkOnly ? "dark" : nzbdAppearance === "auto" ? (nzbdSystemLight ? "light" : "dark") : nzbdAppearance;
   document.documentElement.dataset.layout = nzbdLayout;
   document.documentElement.dataset.palette = nzbdPalette;
   document.documentElement.dataset.mode = nzbdMode;
+  document.documentElement.dataset.density = nzbdDensity;
   document.documentElement.style.colorScheme = nzbdMode;
 } catch {}
 </script>
@@ -165,6 +168,29 @@ try {
     --cockpit-glass:var(--panel);--cockpit-strong:var(--bg);--cockpit-glow:rgba(207,118,67,.28);
     --cockpit-shadow:0 4px 14px rgba(0,0,0,.8);--on-accent:#160b06;
   }
+  /* marquee:begin — every rule from here to marquee:end belongs to Marquee
+     and must be anchored on its layout or palette (tests/ui_contrast_harness.js). */
+  /* Marquee (docs/MARQUEE_DESIGN_CONTRACT.md §2), Runner's blue-violet accent.
+     Contract roles onto the page's existing variables: bg→--bg,
+     surface→--panel, raised→--panel2 and --track, border→--line,
+     text→--ink, text-2→--ink2, text-3→--muted, danger→--bad. --accent is the
+     fill and --accent-text the accent used as text (read by Marquee rules,
+     with --accent as the fallback). --on-accent is the contract's text on an
+     accent fill: no Marquee rule draws text on an accent fill yet, so none
+     reads it, but the harness measures it so the first one starts legible.
+     The contrast harness (tests/ui_contrast_harness.js) parses these two
+     blocks: keep one declaration per variable. */
+  :root[data-palette="marquee"] {
+    --bg:#0E0F13;--panel:#16181D;--panel2:#1F2128;--ink:#EEEFF2;--ink2:#B0B3BC;
+    --muted:#8A8E99;--line:#2D3039;--accent:#8B8FF5;--on-accent:#0E0F13;--accent-text:#A5A8FF;
+    --ok:#4CC38A;--warn:#F0B429;--bad:#F2766B;--track:#1F2128;--radius:8px;
+  }
+  :root[data-palette="marquee"][data-mode="light"] {
+    --bg:#F7F8FA;--panel:#FFFFFF;--panel2:#ECEEF2;--ink:#1B1D23;--ink2:#555A66;
+    --muted:#656A79;--line:#DCDFE5;--accent:#4F46E5;--on-accent:#FFFFFF;--accent-text:#4338CA;
+    --ok:#18794E;--warn:#8A5A00;--bad:#C5312A;--track:#ECEEF2;--radius:8px;
+  }
+  /* marquee:end */
   * { box-sizing: border-box; }
   /* `hidden` is a promise the page makes to itself, and the UA stylesheet
      backs it with `display: none` — which ANY class rule setting `display`
@@ -1039,6 +1065,273 @@ try {
     .queue-table .job-row > .queue-actions { grid-column: 1; grid-row: 4; }
     .queue-table .acts { justify-content: flex-start; }
   }
+
+  /* marquee:begin — anchored on the Marquee layout or palette, to marquee:end. */
+  /* Marquee layout (docs/MARQUEE_DESIGN_CONTRACT.md §3-§5): structure only.
+     Every rule is scoped to data-layout="marquee", reads only the variables
+     every palette defines (plus --accent-text, with --accent as the
+     fallback), and is a container for the same DOM the other layouts
+     render: no element is added, moved or rewritten. Navigation is a
+     sidebar from 1200 px, an icon rail from 840 px and a bottom bar below. */
+  :root[data-layout="marquee"] {
+    --mq-row: 40px; --mq-pad: 8px; --mq-bar: 62px;
+    --mq-i-queue: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6h16M4 12h16M4 18h10'/%3E%3C/svg%3E");
+    --mq-i-history: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 7v5l3 2M12 3a9 9 0 100 18 9 9 0 000-18z'/%3E%3C/svg%3E");
+    --mq-i-files: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z'/%3E%3C/svg%3E");
+    --mq-i-probes: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M11 4a7 7 0 100 14 7 7 0 000-14zM20 20l-4-4'/%3E%3C/svg%3E");
+    --mq-i-logs: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 4h14v16H5zM8 9h8M8 13h8M8 17h5'/%3E%3C/svg%3E");
+    --mq-i-settings: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4'/%3E%3C/svg%3E");
+    --mq-i-running: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 5l12 7-12 7z'/%3E%3C/svg%3E");
+    --mq-i-queued: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 7v5l3 2M12 3a9 9 0 100 18 9 9 0 000-18z'/%3E%3C/svg%3E");
+    --mq-i-paused: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 5v14M15 5v14'/%3E%3C/svg%3E");
+    --mq-i-stalled: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 4l9 16H3zM12 10v4M12 17v.5'/%3E%3C/svg%3E");
+    --mq-i-failed: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 6l12 12M18 6L6 18'/%3E%3C/svg%3E");
+    --mq-i-ok: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5 12l5 5 9-10'/%3E%3C/svg%3E");
+  }
+  :root[data-layout="marquee"][data-density="compact"] { --mq-row: 32px; --mq-pad: 4px; }
+  :root[data-layout="marquee"][data-density="comfortable"] { --mq-row: 48px; --mq-pad: 12px; }
+  :root:not([data-layout="marquee"]) .display-menu .display-density { display: none; }
+  :root[data-layout="marquee"] body { font-size: 14px; }
+  :root[data-layout="marquee"] .wrap { max-width: none; margin: 0; padding: 32px 32px 56px; }
+
+  /* Wordmark: the product name beside an accent dot. */
+  :root[data-layout="marquee"] header { align-items: center; gap: 12px; margin-bottom: 16px; }
+  :root[data-layout="marquee"] header h1 { display: flex; align-items: center; gap: 10px; padding: 0 12px;
+    font-size: 0; letter-spacing: 0; }
+  :root[data-layout="marquee"] header h1::before { content: ""; flex: none; width: 10px; height: 10px;
+    border-radius: 50%; background: var(--accent); }
+  :root[data-layout="marquee"] header h1 .signal { display: none; }
+  :root[data-layout="marquee"] header h1::after { content: none; } /* one mark: not also a palette's ring */
+  :root[data-layout="marquee"] header h1 .product { margin: 0; color: var(--ink); font-size: 18px; font-weight: 700;
+    font-family: var(--font-ui); letter-spacing: 0; text-transform: none; }
+
+  /* Navigation. Destinations and their order are the page's own. */
+  :root[data-layout="marquee"] nav.tabs { margin: 0; border: 0; }
+  :root[data-layout="marquee"] nav.tabs button { border: 0; background: none; box-shadow: none; color: var(--ink2);
+    font-size: 14px; font-weight: 500; border-radius: 8px; }
+  :root[data-layout="marquee"] nav.tabs button:hover { color: var(--ink); background: var(--panel2); }
+  :root[data-layout="marquee"] nav.tabs button.active { color: var(--ink); background: var(--panel2);
+    font-weight: 600; box-shadow: none; }
+  :root[data-layout="marquee"] nav.tabs button[data-tab="queue"] { --mq-icon: var(--mq-i-queue); }
+  :root[data-layout="marquee"] nav.tabs button[data-tab="history"] { --mq-icon: var(--mq-i-history); }
+  :root[data-layout="marquee"] nav.tabs button[data-tab="files"] { --mq-icon: var(--mq-i-files); }
+  :root[data-layout="marquee"] nav.tabs button[data-tab="probes"] { --mq-icon: var(--mq-i-probes); }
+  :root[data-layout="marquee"] nav.tabs button[data-tab="logs"] { --mq-icon: var(--mq-i-logs); }
+  :root[data-layout="marquee"] nav.tabs button[data-tab="settings"] { --mq-icon: var(--mq-i-settings); }
+  :root[data-layout="marquee"] nav.tabs button::before { content: ""; background: currentColor;
+    -webkit-mask: var(--mq-icon) center / contain no-repeat; mask: var(--mq-icon) center / contain no-repeat; }
+  @media (min-width: 1200px) {
+    :root[data-layout="marquee"] .wrap { padding-left: 264px; }
+    :root[data-layout="marquee"] header { position: fixed; left: 0; top: 0; bottom: 0; z-index: 30; width: 232px;
+      margin: 0; padding: 24px 16px; flex-direction: column; flex-wrap: nowrap; align-items: stretch;
+      overflow-y: auto; background: var(--panel); border-right: 1px solid var(--line); }
+    :root[data-layout="marquee"] header .spacer { display: block; flex: 1; }
+    :root[data-layout="marquee"] header .badges { flex-direction: column; align-items: stretch; }
+    :root[data-layout="marquee"] header .badge { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    :root[data-layout="marquee"] nav.tabs { position: fixed; left: 0; top: 72px; z-index: 40; width: 232px;
+      max-height: calc(100vh - 72px); overflow-y: auto; overscroll-behavior: contain;
+      padding: 0 16px; flex-direction: column; flex-wrap: nowrap; gap: 2px; }
+    :root[data-layout="marquee"] nav.tabs button { flex: none; }
+    :root[data-layout="marquee"] nav.tabs button { height: 36px; padding: 0 12px; text-align: left; }
+    :root[data-layout="marquee"] nav.tabs button::before { display: none; }
+  }
+  @media (min-width: 840px) and (max-width: 1199.98px) {
+    :root[data-layout="marquee"] .wrap { padding: 24px 24px 48px 104px; }
+    /* The rail scrolls when the screen is shorter than its six
+       destinations (a landscape phone), so Settings is always reachable. */
+    :root[data-layout="marquee"] nav.tabs { position: fixed; left: 0; top: 0; bottom: 0; z-index: 40; width: 80px;
+      padding: 16px 8px; flex-direction: column; flex-wrap: nowrap; gap: 4px; background: var(--panel);
+      border-right: 1px solid var(--line); overflow-y: auto; overscroll-behavior: contain; }
+    :root[data-layout="marquee"] nav.tabs button { flex: none; display: flex; flex-direction: column; align-items: center; gap: 4px;
+      padding: 10px 2px 8px; font-size: 12px; }
+    :root[data-layout="marquee"] nav.tabs button::before { width: 20px; height: 20px; }
+  }
+  @media (max-width: 839.98px) {
+    :root[data-layout="marquee"] .wrap { padding: 16px 12px calc(var(--mq-bar) + 24px + env(safe-area-inset-bottom)); }
+    /* The bar is exactly --mq-bar tall (plus the safe area), so everything
+       placed above it (toasts, the Save bar, the Display sheet) sits flush. */
+    :root[data-layout="marquee"] nav.tabs { position: fixed; left: 0; right: 0; bottom: 0; z-index: 45; gap: 2px;
+      height: calc(var(--mq-bar) + env(safe-area-inset-bottom));
+      padding: 6px 6px calc(6px + env(safe-area-inset-bottom)); background: var(--panel);
+      border-top: 1px solid var(--line); }
+    :root[data-layout="marquee"] nav.tabs button { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 2px; padding: 0; font-size: 11px; border-radius: 12px;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    :root[data-layout="marquee"] nav.tabs button.active { color: var(--accent-text, var(--accent)); }
+    :root[data-layout="marquee"] nav.tabs button::before { width: 20px; height: 20px; }
+    :root[data-layout="marquee"] #toasts { bottom: calc(var(--mq-bar) + 12px + env(safe-area-inset-bottom)); }
+    :root[data-layout="marquee"] .cfg-bar.sticky { bottom: calc(var(--mq-bar) + env(safe-area-inset-bottom)); }
+    /* Below 840 px the bottom bar owns the screen's foot, so the Display
+       menu is a sheet above it at every width here, not only where the
+       base layouts switch to one (760 px). */
+    :root[data-layout="marquee"] .display-menu { position: fixed; left: 12px; right: 12px; top: auto; width: auto;
+      bottom: calc(var(--mq-bar) + 12px + env(safe-area-inset-bottom)); padding: 12px;
+      max-height: calc(100dvh - var(--mq-bar) - 24px - env(safe-area-inset-bottom)); overflow-y: auto; }
+  }
+
+  /* Status strip: the overview tiles become one card that stays in view
+     while the queue scrolls (wide screens; a phone keeps the space). */
+  :root[data-layout="marquee"] .overview { margin: 0 0 16px; padding: 14px 20px; gap: 16px 32px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
+  @media (min-width: 840px) {
+    :root[data-layout="marquee"] .overview:not(.no-storage) { grid-template-columns: minmax(0, 1.1fr) minmax(300px, 1fr); }
+  }
+  /* Sticky only where the screen is tall enough to leave the queue most of
+     it: a landscape phone or a short window scrolls the strip away. Sticky
+     chrome never hides keyboard focus: the scroll padding is the measured
+     height of the strip at the top and of Settings' Save bar at the foot
+     (--mq-strip, --mq-save, set by trackMarqueeChrome), plus the bottom
+     bar below 840 px. */
+  :root[data-layout="marquee"] { scroll-padding-bottom: calc(var(--mq-save, 0px) + 16px); }
+  @media (min-width: 840px) and (min-height: 600px) {
+    :root[data-layout="marquee"] { scroll-padding-top: calc(var(--mq-strip, 0px) + 16px); }
+    :root[data-layout="marquee"] .overview { position: sticky; top: 0; z-index: 20; box-shadow: 0 -8px 0 0 var(--bg); }
+  }
+  @media (max-width: 839.98px) {
+    :root[data-layout="marquee"] { scroll-padding-bottom: calc(var(--mq-bar) + var(--mq-save, 0px) + 16px + env(safe-area-inset-bottom)); }
+  }
+  :root[data-layout="marquee"] .stats,
+  :root[data-layout="marquee"] .overview.no-storage .stats { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 40px; }
+  :root[data-layout="marquee"] .stat { display: flex; flex-direction: column-reverse; gap: 2px; padding: 0;
+    background: none; border: 0; border-radius: 0; box-shadow: none; }
+  :root[data-layout="marquee"] .stat .l { margin: 0; color: var(--ink2); font-size: 12px; }
+  :root[data-layout="marquee"] .stat .l::first-letter { text-transform: uppercase; }
+  :root[data-layout="marquee"] .stat .v { font-size: 16px; font-weight: 600; }
+  :root[data-layout="marquee"] .stat.rate-tile { display: grid; grid-template-columns: auto 120px; column-gap: 14px;
+    align-items: center; overflow: visible; }
+  :root[data-layout="marquee"] .rate-tile .l { grid-column: 1; grid-row: 1; }
+  :root[data-layout="marquee"] .rate-tile .v { grid-column: 1; grid-row: 2; font-size: 24px; font-weight: 700; }
+  :root[data-layout="marquee"] #spark { position: static; grid-column: 2; grid-row: 1 / span 2; width: 120px; height: 36px;
+    opacity: 1; }
+  :root[data-layout="marquee"] .transfer-pair { display: flex; gap: 40px; }
+  :root[data-layout="marquee"] .transfer-pair > div { display: flex; flex-direction: column-reverse; gap: 2px; }
+  :root[data-layout="marquee"] .transfer-pair > div + div { padding-left: 0; border-left: 0; }
+  :root[data-layout="marquee"] .transfer-pair .v { font-size: 16px; }
+  :root[data-layout="marquee"] .storage-panel { padding: 0 0 0 24px; background: none; border: 0;
+    border-left: 1px solid var(--line); border-radius: 0; box-shadow: none; }
+  :root[data-layout="marquee"] .storage-head b { font-size: 12px; letter-spacing: 0; text-transform: none; color: var(--ink2); }
+  @media (max-width: 839.98px) {
+    :root[data-layout="marquee"] .storage-panel { padding: 12px 0 0; border-left: 0; border-top: 1px solid var(--line); }
+  }
+
+  /* Toolbar and controls: 32 px buttons, 8 px radii. */
+  :root[data-layout="marquee"] .controls { margin: 0 0 16px; gap: 8px; }
+  /* Every button, disclosure and button-styled link meets the 24x24 px
+     pointer floor (design reference §2): the toolbar's `set` buttons, the
+     row move arrows, the detail's file disclosure and "download source"
+     were 19-23 px. (Checkboxes sit inside their labels, which are larger.) */
+  :root[data-layout="marquee"] button { border-radius: 8px; font-weight: 500; }
+  :root[data-layout="marquee"] :is(button, summary, .btnlike) { min-width: 24px; min-height: 24px; }
+  :root[data-layout="marquee"] .btnlike { display: inline-flex; align-items: center; }
+  :root[data-layout="marquee"] .controls > button { min-height: 32px; padding: 0 12px; }
+  :root[data-layout="marquee"] input[type=number], :root[data-layout="marquee"] .display-settings > summary { border-radius: 8px; }
+  :root[data-layout="marquee"] .display-settings > summary { padding: 5px 12px; font-size: 13px; }
+  :root[data-layout="marquee"] .display-menu { border-radius: 12px; }
+  /* The menu hangs right-aligned under its summary, so the summary must end
+     a toolbar row: when the toolbar wraps, Display starts the next row and
+     a 230 px menu would hang off the left edge (or over the sidebar). An
+     auto margin keeps it at the row's end; on one row the spacer before it
+     already takes the free space, so nothing moves there. */
+  @media (min-width: 840px) {
+    :root[data-layout="marquee"] .display-settings { margin-left: auto; }
+  }
+
+  /* Tables: cards with sentence-case headings, tabular figures, and row
+     height from the density preference (a minimum: a row whose content
+     needs a second line keeps it). */
+  :root[data-layout="marquee"] table { margin-top: 16px; border-radius: 12px; }
+  :root[data-layout="marquee"] th { height: 40px; padding-top: 0; padding-bottom: 0; font-size: 12px;
+    font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--ink2); }
+  :root[data-layout="marquee"] :is(#history-body, #files-body, #probes-body) > tr:not(.detail-tr):not(.section-tr) > td {
+    height: var(--mq-row); padding-top: var(--mq-pad); padding-bottom: var(--mq-pad); }
+  :root[data-layout="marquee"] tr.section-tr > td.section { font-size: 12px; font-weight: 600; letter-spacing: 0;
+    text-transform: none; color: var(--ink2); }
+  :root[data-layout="marquee"] .sec-count { opacity: 1; color: var(--muted); }
+  @media (min-width: 1200px) {
+    /* History's four row actions on one line, so a row is one line tall. */
+    :root[data-layout="marquee"] #history-body > tr:not(.detail-tr) .acts { display: flex;
+      flex-wrap: nowrap; justify-content: flex-end; }
+    :root[data-layout="marquee"] #history-body > tr:not(.detail-tr) .acts button { white-space: nowrap; }
+  }
+  /* One-line names only where the queue is a table (the hover title carries
+     the rest); the card layout below 1001 px keeps the base two lines,
+     since touch has no hover. */
+  @container (min-width: 1001px) {
+    :root[data-layout="marquee"] .queue-table .queue-name .name { -webkit-line-clamp: 1; }
+    :root[data-layout="marquee"] .queue-table .job-row > td { height: var(--mq-row); padding-top: var(--mq-pad);
+      padding-bottom: var(--mq-pad); vertical-align: middle; }
+  }
+  :root[data-layout="marquee"] #queue-body tr.job-downloading { --job-accent: var(--accent); }
+
+  /* Status badge: icon, label and colour together (design reference §5).
+     The label is shown exactly as the page writes it: .st also carries free
+     text (an error, a path, a file name), and CSS never changes the case of
+     data. The colour classes are shared by several statuses (ok is both
+     downloading and done; warn is paused, repairing and skipped), so an
+     icon comes only from a signal that names the status: the queue row's
+     section class (not while an action on it is still unconfirmed), the
+     history verdict, a finished file. Anything else gets no icon. Each
+     status rule sets the icon, --mq-mark (which turns it on) and room for it. */
+  :root[data-layout="marquee"] .st { position: relative; padding: 0; background: none; border-radius: 0;
+    font-size: 13px; font-weight: 600; letter-spacing: 0; line-height: 20px; }
+  :root[data-layout="marquee"] .st::before { content: var(--mq-mark, none); position: absolute; left: 0; top: 3px;
+    width: 14px; height: 14px; background: currentColor;
+    -webkit-mask: var(--mq-icon) center / contain no-repeat; mask: var(--mq-icon) center / contain no-repeat; }
+  :root[data-layout="marquee"] .st.dim { color: var(--ink2); }
+  :root[data-layout="marquee"] .st.bad { --mq-mark: ""; padding-left: 20px; --mq-icon: var(--mq-i-failed); }
+  :root[data-layout="marquee"] #queue-body tr.job-row.active-job:not(.job-post_queued):not(.pending) .st:not(.bad),
+  :root[data-layout="marquee"] #queue-body tr.job-row.active-job:not(.job-post_queued):not(.pending) + tr.detail-tr .jd-head > .st:not(.bad) {
+    --mq-mark: ""; padding-left: 20px; --mq-icon: var(--mq-i-running); }
+  :root[data-layout="marquee"] #queue-body tr.job-row.active-job:not(.job-post_queued):not(.pending) .st:is(.ok, .dim),
+  :root[data-layout="marquee"] #queue-body tr.job-row.active-job:not(.job-post_queued):not(.pending) + tr.detail-tr .jd-head > .st:is(.ok, .dim) {
+    color: var(--accent-text, var(--accent)); }
+  :root[data-layout="marquee"] #queue-body tr.job-row.job-paused:not(.pending) .st:not(.bad),
+  :root[data-layout="marquee"] #queue-body tr.job-row.job-paused:not(.pending) + tr.detail-tr .jd-head > .st:not(.bad) {
+    color: var(--ink); --mq-mark: ""; padding-left: 20px; --mq-icon: var(--mq-i-paused); }
+  :root[data-layout="marquee"] #queue-body tr.job-row.job-waiting:not(.pending) .st:not(.bad),
+  :root[data-layout="marquee"] #queue-body tr.job-row.job-waiting:not(.pending) + tr.detail-tr .jd-head > .st:not(.bad),
+  :root[data-layout="marquee"] #queue-body tr.job-row.job-post_queued:not(.pending) .st:not(.bad),
+  :root[data-layout="marquee"] #queue-body tr.job-row.job-post_queued:not(.pending) + tr.detail-tr .jd-head > .st:not(.bad) {
+    color: var(--ink2); --mq-mark: ""; padding-left: 20px; --mq-icon: var(--mq-i-queued); }
+  :root[data-layout="marquee"] #queue-body tr.job-row.job-completed:not(.pending) .st:not(.bad),
+  :root[data-layout="marquee"] #queue-body tr.job-row.job-completed:not(.pending) + tr.detail-tr .jd-head > .st:not(.bad),
+  :root[data-layout="marquee"] .jd-files .st.ok,
+  :root[data-layout="marquee"] #history-body > tr:not(.detail-tr) > td > .st.ok,
+  :root[data-layout="marquee"] #history-body > tr.detail-tr .jd-head > .st.ok { --mq-mark: ""; padding-left: 20px; --mq-icon: var(--mq-i-ok); }
+  :root[data-layout="marquee"] #history-body > tr:not(.detail-tr) > td > .st.warn,
+  :root[data-layout="marquee"] #history-body > tr.detail-tr .jd-head > .st.warn { --mq-mark: ""; padding-left: 20px; --mq-icon: var(--mq-i-stalled); }
+
+  /* Health: healthColor() writes an inline hsl() tuned for the older dark
+     palettes, which reads under 3:1 on Marquee's surfaces. Under Marquee
+     (layout or palette) the number is drawn in --ink and the health hue
+     moves to a dot beside it: `color` keeps the inline value, so the dot's
+     currentColor is still the health signal; only the glyph fill changes. */
+  :root:is([data-layout="marquee"], [data-palette="marquee"]) #queue-body .health[style*="color"] {
+    -webkit-text-fill-color: var(--ink); }
+  :root:is([data-layout="marquee"], [data-palette="marquee"]) #queue-body .health[style*="color"]::before {
+    content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%;
+    background: currentColor; vertical-align: 1px; }
+
+  /* History, Files, Logs and Settings in the same language. */
+  :root[data-layout="marquee"] #history-sync, :root[data-layout="marquee"] #logbox, :root[data-layout="marquee"] .cfg-card { border-radius: 12px; }
+  :root[data-layout="marquee"] .cfg-card { margin-top: 16px; padding: 16px 20px 12px; }
+  :root[data-layout="marquee"] .cfg-card > h3 { font-size: 16px; font-weight: 600; }
+  :root[data-layout="marquee"] .cfg-card > .desc { color: var(--ink2); font-size: 13px; }
+  :root[data-layout="marquee"] .field-help { font-size: 12px; }
+  :root[data-layout="marquee"] .cfg-grid input[type=text], :root[data-layout="marquee"] .cfg-grid input[type=password],
+  :root[data-layout="marquee"] .cfg-grid input[type=number], :root[data-layout="marquee"] .cfg-grid select { border-radius: 8px; }
+  @media (min-width: 840px) {
+    /* Settings rows: label (and its one help line) left, control right. */
+    :root[data-layout="marquee"] .cfg-grid { display: block; margin-bottom: 4px; }
+    :root[data-layout="marquee"] .cfg-grid > label { display: grid; grid-template-columns: minmax(0, 1fr) minmax(180px, 320px);
+      align-items: center; column-gap: 24px; padding: 12px 0; border-top: 1px solid var(--line);
+      font-size: 14px; color: var(--ink); }
+    :root[data-layout="marquee"] .cfg-grid > label > :is(input, select, textarea) { grid-column: 2; grid-row: 1 / span 2; }
+    :root[data-layout="marquee"] .cfg-grid > label > .field-help { grid-column: 1; margin: 0; }
+    :root[data-layout="marquee"] .cfg-grid > label.chk { padding-top: 12px; }
+    :root[data-layout="marquee"] .cfg-grid > label.chk > input { justify-self: end; }
+  }
+  /* marquee:end */
 </style>
 </head>
 <body>
@@ -1165,6 +1458,14 @@ try {
             <option value="classic">Classic</option>
             <option value="plex">Plex</option>
             <option value="theater">Theater</option>
+            <option value="marquee">Marquee</option>
+          </select>
+        </label>
+        <label class="display-density">Row density
+          <select id="display-density">
+            <option value="compact">Compact</option>
+            <option value="default">Default</option>
+            <option value="comfortable">Comfortable</option>
           </select>
         </label>
         <label>Color scheme
@@ -1183,6 +1484,7 @@ try {
             <option value="redline">Redline</option>
             <option value="panovic">Burnt Pumpkin</option>
             <option value="copper">Copper</option>
+            <option value="marquee">Marquee</option>
           </select>
         </label>
         <label>Appearance
@@ -1502,22 +1804,27 @@ function fmtEta(bytes, bps) {
 }
 
 // ---- display: structure, paint, and brightness are independent -----------
-const DISPLAY_LAYOUTS = ["classic", "plex", "theater"];
-const DISPLAY_PALETTES = ["classic", "terminal", "noirr", "amber", "giallo", "silver", "void", "vhs", "paper", "tide", "panoptic", "redline", "panovic", "copper"];
+const DISPLAY_LAYOUTS = ["classic", "plex", "theater", "marquee"];
+const DISPLAY_PALETTES = ["classic", "terminal", "noirr", "amber", "giallo", "silver", "void", "vhs", "paper", "tide", "panoptic", "redline", "panovic", "copper", "marquee"];
 const DISPLAY_APPEARANCES = ["auto", "light", "dark"];
+// Row density is pure presentation: only the Marquee layout reads it, so
+// every other layout looks the same whatever is stored here.
+const DISPLAY_DENSITIES = ["compact", "default", "comfortable"];
 const DISPLAY_DARK_ONLY = new Set(["void", "vhs", "panoptic", "redline", "panovic", "copper"]);
-const DISPLAY_PALETTE_LABELS = { panovic: "Burnt Pumpkin", copper: "Copper" };
+const DISPLAY_PALETTE_LABELS = { panovic: "Burnt Pumpkin", copper: "Copper", marquee: "Marquee" };
 function readDisplay() {
-  let layout = "classic", palette = "classic", appearance = "auto";
+  let layout = "classic", palette = "classic", appearance = "auto", density = "default";
   try {
     layout = localStorage.getItem("nzbd-layout") || layout;
     palette = localStorage.getItem("nzbd-palette") || palette;
     appearance = localStorage.getItem("nzbd-theme") || appearance;
+    density = localStorage.getItem("nzbd-density") || density;
   } catch {}
   if (!DISPLAY_LAYOUTS.includes(layout)) layout = "classic";
   if (!DISPLAY_PALETTES.includes(palette)) palette = "classic";
   if (!DISPLAY_APPEARANCES.includes(appearance)) appearance = "auto";
-  return { layout, palette, appearance };
+  if (!DISPLAY_DENSITIES.includes(density)) density = "default";
+  return { layout, palette, appearance, density };
 }
 function displayMode(palette, appearance) {
   if (DISPLAY_DARK_ONLY.has(palette)) return "dark";
@@ -1526,6 +1833,32 @@ function displayMode(palette, appearance) {
   catch { return "dark"; }
 }
 let CURRENT_DISPLAY = null;
+// Marquee's sticky chrome is as tall as its content: the status strip has
+// a row per storage path, and Settings' Save bar carries its message. The
+// page's scroll padding follows their measured heights, so a control that
+// takes keyboard focus is scrolled clear of them, not under them (design
+// reference §2, WCAG 2.4.11). Only Marquee CSS reads --mq-strip and
+// --mq-save; leaving Marquee removes them.
+let chromeObserver = null;
+function trackMarqueeChrome(on) {
+  const root = document.documentElement;
+  if (!on) {
+    if (chromeObserver) {
+      chromeObserver.disconnect(); chromeObserver = null;
+      root.style.removeProperty("--mq-strip"); root.style.removeProperty("--mq-save");
+    }
+    return;
+  }
+  const strip = document.querySelector(".overview"), save = document.querySelector(".cfg-bar.sticky");
+  if (chromeObserver || !strip || !save || typeof ResizeObserver !== "function") return;
+  const px = (el) => Math.ceil(el.getBoundingClientRect().height) + "px";
+  chromeObserver = new ResizeObserver(() => {
+    root.style.setProperty("--mq-strip", px(strip));
+    root.style.setProperty("--mq-save", px(save));
+  });
+  chromeObserver.observe(strip);
+  chromeObserver.observe(save);
+}
 function applyDisplay(settings) {
   CURRENT_DISPLAY = settings;
   const root = document.documentElement;
@@ -1533,21 +1866,26 @@ function applyDisplay(settings) {
   root.dataset.layout = settings.layout;
   root.dataset.palette = settings.palette;
   root.dataset.mode = mode;
+  root.dataset.density = settings.density;
   root.style.colorScheme = mode;
+  trackMarqueeChrome(settings.layout === "marquee");
   $("display-layout").value = settings.layout;
+  $("display-density").value = settings.density;
   $("display-palette").value = settings.palette;
   $("display-appearance").value = settings.appearance;
   const note = $("display-note");
   const paletteLabel = DISPLAY_PALETTE_LABELS[settings.palette] || settings.palette.toUpperCase();
   note.hidden = !DISPLAY_DARK_ONLY.has(settings.palette);
   note.textContent = note.hidden ? "" : paletteLabel + " is a midnight-only scheme and stays dark.";
-  $("display-summary").title = "Layout: " + settings.layout + " · color scheme: " + paletteLabel + " · appearance: " + settings.appearance;
+  $("display-summary").title = "Layout: " + settings.layout + " · color scheme: " + paletteLabel + " · appearance: " + settings.appearance +
+    (settings.layout === "marquee" ? " · rows: " + settings.density : "");
 }
 function saveDisplay(settings) {
   try {
     localStorage.setItem("nzbd-layout", settings.layout);
     localStorage.setItem("nzbd-palette", settings.palette);
     localStorage.setItem("nzbd-theme", settings.appearance);
+    localStorage.setItem("nzbd-density", settings.density);
   } catch {}
   applyDisplay(settings);
 }
@@ -1556,6 +1894,7 @@ function initDisplay() {
   $("display-layout").onchange = () => saveDisplay({ ...CURRENT_DISPLAY, layout: $("display-layout").value });
   $("display-palette").onchange = () => saveDisplay({ ...CURRENT_DISPLAY, palette: $("display-palette").value });
   $("display-appearance").onchange = () => saveDisplay({ ...CURRENT_DISPLAY, appearance: $("display-appearance").value });
+  $("display-density").onchange = () => saveDisplay({ ...CURRENT_DISPLAY, density: $("display-density").value });
   try {
     const media = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)");
     if (media && media.addEventListener) media.addEventListener("change", () => {
@@ -7301,7 +7640,7 @@ function pollPass() {
 // browser never sees it.
 if (typeof __nzbd_test_enable !== "undefined") {
   window.__nzbd_test = {
-    readDisplay, displayMode, applyDisplay, DISPLAY_LAYOUTS, DISPLAY_PALETTES,
+    readDisplay, displayMode, applyDisplay, DISPLAY_LAYOUTS, DISPLAY_PALETTES, DISPLAY_DENSITIES,
     rowModel, reconcileRows, applyRow, differ, KINDS, store,
     controlPendingLabel, controlPendingText, mergePendingJobs, acquisitionStatus, overlayPendingObservations, refreshPendingObservations,
     histModel, fileModel, statusModels, storageModels, storageIoModel, noteStorageIo, sampleStorageIo, applyStorageIoFrame, storageRuns, storageIo, storageIoLatest, queueModels, detailModel,

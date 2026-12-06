@@ -47,7 +47,8 @@ import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useNzbd } from '../hooks/useNzbd';
 import { QueueSectionKey, sectionQueueJobs, sectionTotals, isPostProcessingSection } from '../queueSections';
 import { DOWNLOAD_PRIORITIES, downloadPriorityLabel } from '../priority';
-import { Theme, useDisplayPreferences, useTheme } from '../theme';
+import { Theme, useDisplayPreferences, useLayout, useTheme } from '../theme';
+import { STATUS_VOCABULARY, jobStatusKind, statusKindColor } from '../statusVocabulary';
 import { useCollapsedSections } from '../storage/queuePreferences';
 import { SeedPolicyEditor } from '../components/SeedPolicyEditor';
 import { controlPendingLabel, controlPendingText } from '../controlPending';
@@ -201,6 +202,11 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
   };
 
   const plexBottom = layout === 'plex' && !wide;
+  // Marquee: a floating pill tab bar at the bottom of a phone, a centred pill
+  // at the top on a wide screen (contract §4).
+  const marquee = layout === 'marquee';
+  const marqueeBottom = marquee && !wide;
+  const bottomTabs = plexBottom || marqueeBottom;
   const sectionTabs = (
     <View
       accessibilityRole="tablist"
@@ -209,6 +215,8 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
         layout === 'theater' && styles.tabsTheater,
         layout === 'plex' && wide && styles.tabsPlexWide,
         plexBottom && styles.tabsPlexBottom,
+        marquee && styles.tabsMarquee,
+        marquee && wide && styles.tabsMarqueeTop,
       ]}
     >
       {(['queue', 'history', 'logs'] as AppSection[]).map((section) => (
@@ -221,11 +229,18 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
             styles.tab,
             layout === 'theater' && styles.tabTheater,
             layout === 'plex' && styles.tabPlex,
-            activeSection === section && styles.tabSelected,
+            marquee && styles.tabMarquee,
+            activeSection === section && (marquee ? styles.tabSelectedMarquee : styles.tabSelected),
             pressed && styles.pressed,
           ]}
         >
-          <Text style={[styles.tabText, activeSection === section && styles.tabTextSelected]}>
+          <Text
+            style={[
+              styles.tabText,
+              marquee && styles.tabTextMarquee,
+              activeSection === section && (marquee ? styles.tabTextSelectedMarquee : styles.tabTextSelected),
+            ]}
+          >
             {section[0].toUpperCase() + section.slice(1)}
           </Text>
         </Pressable>
@@ -310,7 +325,7 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
       ) : null}
       {activeSection === 'queue' && status ? <GuardBanner status={status} styles={styles} /> : null}
 
-      {!plexBottom ? sectionTabs : null}
+      {!bottomTabs ? sectionTabs : null}
 
       {activeSection === 'queue' && status ? (
         <View style={styles.overviewDock}>
@@ -422,8 +437,8 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
         <LogsView config={config} />
       )}
 
-      {plexBottom ? (
-        <SafeAreaView edges={['bottom', 'left', 'right']} style={styles.plexBottomSafe}>
+      {bottomTabs ? (
+        <SafeAreaView edges={['bottom', 'left', 'right']} style={marqueeBottom ? styles.marqueeBottomSafe : styles.plexBottomSafe}>
           {sectionTabs}
         </SafeAreaView>
       ) : null}
@@ -737,12 +752,21 @@ export function JobCard({
   const fetchingAcquisition = statusKey === 'fetching' && acquisition;
   const now = useNow(30_000, fetchingNzb || !!hold);
   const showProgress = !fetchingNzb && !fetchingAcquisition && !postProcessing && !seed && !['fetching_source', 'fetching_metadata', 'failed', 'missing_files'].includes(phase ?? '');
+  const statusText = pendingLabel ?? (hold ? 'held' : job.verification && job.status !== 'paused' ? 'Verifying recovery' : acquisitionLabel ?? (phase ? torrentStatus(job) : jobStatusLabel(job.status, job.ready)));
+  // Marquee: every row leads with the vocabulary badge (icon + label +
+  // colour); the job's own wording follows when it says something more.
+  const theme = useTheme();
+  const marquee = useLayout() === 'marquee';
+  const kind = jobStatusKind(job);
+  const badge = STATUS_VOCABULARY[kind];
+  const showStatusText = showStatus && !(marquee && statusText.toLowerCase() === badge.label.toLowerCase());
   return (
     <View
       style={[
         styles.jobCard,
         styles.jobCardStage,
-        { backgroundColor: tone.background, borderLeftColor: tone.accent },
+        { backgroundColor: marquee ? theme.panel : tone.background, borderLeftColor: tone.accent },
+        marquee && styles.jobCardMarquee,
         expanded && styles.jobCardExpanded,
       ]}
     >
@@ -768,9 +792,17 @@ export function JobCard({
           </View>
         ) : null}
         <View style={styles.jobMeta}>
-          {showStatus ? (
-            <Text style={[styles.status, (statusKey === 'failed' || phase === 'missing_files' || phase === 'failed') && styles.statusFailed]}>
-              {pendingLabel ?? (hold ? 'held' : job.verification && job.status !== 'paused' ? 'Verifying recovery' : acquisitionLabel ?? (phase ? torrentStatus(job) : jobStatusLabel(job.status, job.ready)))}
+          {marquee ? (
+            // Part of the card's one button: not a focus stop of its own, and
+            // the glyph is not read (the label says the same thing).
+            <View style={styles.statusBadge}>
+              <Text accessibilityElementsHidden importantForAccessibility="no" style={[styles.statusBadgeIcon, { color: statusKindColor(kind, theme) }]}>{badge.icon}</Text>
+              <Text style={[styles.statusBadgeLabel, { color: statusKindColor(kind, theme) }]}>{badge.label}</Text>
+            </View>
+          ) : null}
+          {showStatusText ? (
+            <Text style={marquee ? styles.metaText : [styles.status, (statusKey === 'failed' || phase === 'missing_files' || phase === 'failed') && styles.statusFailed]}>
+              {statusText}
             </Text>
           ) : null}
           {pendingLabel ? <Text style={job.controlPending?.state === 'review_required' ? styles.statusFailed : styles.metaText}>{controlPendingText(job)}</Text> : null}
@@ -1380,6 +1412,32 @@ export const makeStyles = (theme: Theme) =>
     tabTheater: { flex: 1, minWidth: 0, borderRadius: 18 },
     tabPlex: { flex: 1, minWidth: 0, borderRadius: 13 },
     tabSelected: { backgroundColor: theme.accentSoft },
+    // Marquee tab bar: a pill on the surface colour; the selected tab sits on
+    // the raised colour in accent-text. Targets are at least 48 pt tall.
+    tabsMarquee: {
+      marginHorizontal: 16,
+      marginBottom: 8,
+      paddingHorizontal: 4,
+      paddingVertical: 4,
+      gap: 4,
+      borderWidth: 1,
+      borderBottomWidth: 1,
+      borderColor: theme.border,
+      borderBottomColor: theme.border,
+      borderRadius: 999,
+      backgroundColor: theme.panel,
+      shadowColor: '#000000',
+      shadowOpacity: theme.dark ? 0.5 : 0.12,
+      shadowRadius: 14,
+      shadowOffset: { width: 0, height: 6 },
+      elevation: 8,
+    },
+    tabsMarqueeTop: { alignSelf: 'center', minWidth: 360, marginTop: 10, marginBottom: 6 },
+    tabMarquee: { flex: 1, minWidth: 0, minHeight: 48, borderRadius: 999 },
+    tabSelectedMarquee: { backgroundColor: theme.panelAlt },
+    tabTextMarquee: { fontSize: 13, fontWeight: '500' },
+    tabTextSelectedMarquee: { color: theme.accentText ?? theme.accent, fontWeight: '600' },
+    marqueeBottomSafe: { backgroundColor: theme.background, paddingTop: 6 },
     tabText: { color: theme.textMuted, fontSize: 12, fontWeight: '800' },
     tabTextSelected: { color: theme.accent },
     overviewDock: {
@@ -1631,6 +1689,7 @@ export const makeStyles = (theme: Theme) =>
       overflow: 'hidden',
     },
     jobCardStage: { borderLeftWidth: 3 },
+    jobCardMarquee: { borderRadius: 12 },
     jobCardExpanded: { borderColor: theme.accent },
     jobMain: { padding: 14, gap: 10 },
     pressed: { opacity: 0.72 },
@@ -1642,6 +1701,9 @@ export const makeStyles = (theme: Theme) =>
     jobMeta: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 9 },
     status: { color: theme.accent, fontSize: 11, fontWeight: '800', textTransform: 'uppercase' },
     statusFailed: { color: theme.danger },
+    statusBadge: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+    statusBadgeIcon: { fontSize: 12, fontWeight: '700' },
+    statusBadgeLabel: { fontSize: 12, fontWeight: '600' },
     metaText: { color: theme.textMuted, fontSize: 11, fontVariant: ['tabular-nums'] },
     jobActions: { padding: 13, paddingTop: 0, gap: 12 },
     jobFacts: {

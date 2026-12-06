@@ -1,4 +1,4 @@
-import { LAYOUT_OPTIONS, PALETTE_OPTIONS, resolveTheme } from '../src/theme';
+import { LAYOUT_OPTIONS, PALETTE_OPTIONS, isDarkOnlyPalette, resolveTheme } from '../src/theme';
 
 test('system theme follows the device and falls back to dark', () => {
   expect(resolveTheme('system', 'light').dark).toBe(false);
@@ -26,7 +26,7 @@ test('the current native colors remain Classic', () => {
 });
 
 test('the native app ships the shared display catalogue', () => {
-  expect(LAYOUT_OPTIONS.map((option) => option.id)).toEqual(['classic', 'plex', 'theater']);
+  expect(LAYOUT_OPTIONS.map((option) => option.id)).toEqual(['classic', 'plex', 'theater', 'marquee']);
   expect(PALETTE_OPTIONS.map((option) => option.id)).toEqual([
     'classic',
     'terminal',
@@ -42,6 +42,7 @@ test('the native app ships the shared display catalogue', () => {
     'redline',
     'panovic',
     'copper',
+    'marquee',
   ]);
 });
 
@@ -78,4 +79,52 @@ test('midnight-only palettes ignore light appearance', () => {
     warning: '#d9a05b',
     danger: '#ff7a66',
   });
+});
+
+test('Marquee is offered as a layout and a palette, labelled Marquee', () => {
+  expect(LAYOUT_OPTIONS.find((option) => option.id === 'marquee')?.name).toBe('Marquee');
+  expect(PALETTE_OPTIONS.find((option) => option.id === 'marquee')?.name).toBe('Marquee');
+  expect(isDarkOnlyPalette('marquee')).toBe(false);
+});
+
+test('the Marquee palette carries the contract colours in dark and light', () => {
+  expect(resolveTheme('dark', 'light', 'marquee')).toMatchObject({
+    dark: true,
+    background: '#0E0F13',
+    panel: '#16181D',
+    panelAlt: '#1F2128',
+    border: '#2D3039',
+    text: '#EEEFF2',
+    textMuted: '#B0B3BC',
+    accent: '#8B8FF5',
+    onAccent: '#0E0F13',
+    accentText: '#A5A8FF',
+    success: '#4CC38A',
+    warning: '#F0B429',
+    danger: '#F2766B',
+  });
+  expect(resolveTheme('light', 'dark', 'marquee')).toMatchObject({
+    dark: false,
+    background: '#F7F8FA',
+    panel: '#FFFFFF',
+    panelAlt: '#ECEEF2',
+    border: '#DCDFE5',
+    text: '#1B1D23',
+    textMuted: '#555A66',
+    accent: '#4F46E5',
+    onAccent: '#FFFFFF',
+    accentText: '#4338CA',
+    success: '#18794E',
+    warning: '#8A5A00',
+    danger: '#C5312A',
+  });
+  expect(resolveTheme('system', 'light', 'marquee').dark).toBe(false);
+});
+
+test('no existing palette gains a separate accent-text colour', () => {
+  for (const { id } of PALETTE_OPTIONS) {
+    if (id === 'marquee') continue;
+    expect(resolveTheme('dark', 'dark', id).accentText).toBeUndefined();
+    expect(resolveTheme('light', 'light', id).accentText).toBeUndefined();
+  }
 });
