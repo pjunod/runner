@@ -22,7 +22,7 @@ import {
 } from './storage/themePreference';
 
 export type ThemePreference = 'system' | 'light' | 'dark';
-export type LayoutPreference = 'classic' | 'plex' | 'theater';
+export type LayoutPreference = 'classic' | 'plex' | 'theater' | 'marquee';
 export type PalettePreference =
   | 'classic'
   | 'terminal'
@@ -37,12 +37,14 @@ export type PalettePreference =
   | 'panoptic'
   | 'redline'
   | 'panovic'
-  | 'copper';
+  | 'copper'
+  | 'marquee';
 
 export const LAYOUT_OPTIONS: ReadonlyArray<{ id: LayoutPreference; name: string }> = [
   { id: 'classic', name: 'Classic' },
   { id: 'plex', name: 'Plex' },
   { id: 'theater', name: 'Theater' },
+  { id: 'marquee', name: 'Marquee' },
 ];
 
 export const PALETTE_OPTIONS: ReadonlyArray<{ id: PalettePreference; name: string; darkOnly?: boolean }> = [
@@ -60,6 +62,7 @@ export const PALETTE_OPTIONS: ReadonlyArray<{ id: PalettePreference; name: strin
   { id: 'redline', name: 'Redline', darkOnly: true },
   { id: 'panovic', name: 'Burnt Pumpkin', darkOnly: true },
   { id: 'copper', name: 'Copper', darkOnly: true },
+  { id: 'marquee', name: 'Marquee' },
 ];
 
 export interface Theme {
@@ -78,6 +81,12 @@ export interface Theme {
   danger: string;
   dangerSoft: string;
   overlay: string;
+  /**
+   * The accent used as text or an outline on a surface, where it differs
+   * from the accent fill (Marquee `accent-text`). Optional: palettes without
+   * it use `accent`, so read it as `theme.accentText ?? theme.accent`.
+   */
+  accentText?: string;
 }
 
 type ThemeColors = Omit<Theme, 'dark' | 'accentSoft' | 'dangerSoft' | 'overlay'>;
@@ -242,6 +251,36 @@ const palettes: Record<PalettePreference, PaletteThemes> = {
       success: '#5fb582', warning: '#d9a05b', danger: '#ff7a66',
     }),
   },
+  // Marquee (docs/MARQUEE_DESIGN_CONTRACT.md §2), Runner's blue-violet accent.
+  // Contract roles onto the existing fields: bg → background, surface → panel,
+  // raised → panelAlt, text-2 → textMuted, ok → success, warn → warning,
+  // accent-text → accentText. text-3 and info have no field here: nothing on
+  // mobile needs a third text tier, and Running uses the accent (design
+  // reference §5), so neither is mapped. The contrast test in
+  // __tests__/marquee-contrast-test.ts measures every pair the app draws.
+  marquee: {
+    dark: {
+      ...makeTheme(true, {
+        background: '#0E0F13', panel: '#16181D', panelAlt: '#1F2128', border: '#2D3039',
+        text: '#EEEFF2', textMuted: '#B0B3BC', accent: '#8B8FF5', onAccent: '#0E0F13',
+        success: '#4CC38A', warning: '#F0B429', danger: '#F2766B',
+      }),
+      accentText: '#A5A8FF',
+    },
+    light: {
+      ...makeTheme(false, {
+        background: '#F7F8FA', panel: '#FFFFFF', panelAlt: '#ECEEF2', border: '#DCDFE5',
+        text: '#1B1D23', textMuted: '#555A66', accent: '#4F46E5', onAccent: '#FFFFFF',
+        success: '#18794E', warning: '#8A5A00', danger: '#C5312A',
+      }),
+      accentText: '#4338CA',
+      // makeTheme's 14% light tints leave danger text on dangerSoft (4.16:1)
+      // and success text on accentSoft (4.40:1) under AA; 7% passes both and
+      // keeps the contract's text colours, which the other clients share.
+      accentSoft: alpha('#4F46E5', 0.07),
+      dangerSoft: alpha('#C5312A', 0.07),
+    },
+  },
 };
 
 interface ThemeContextValue {
@@ -325,6 +364,15 @@ export function resolveTheme(
 
 export function useTheme(): Theme {
   return useThemeContext().theme;
+}
+
+/**
+ * The chosen layout, or the default outside a ThemeProvider. Components that
+ * only restyle under a layout read it here, so they render as before wherever
+ * no provider exists.
+ */
+export function useLayout(): LayoutPreference {
+  return useContext(ThemeContext)?.layout ?? 'classic';
 }
 
 export function useThemePreference(): Pick<ThemeContextValue, 'preference' | 'setPreference'> {

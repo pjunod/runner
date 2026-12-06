@@ -22,7 +22,7 @@ export async function saveThemePreference(preference: ThemePreference): Promise<
 export async function loadLayoutPreference(): Promise<LayoutPreference | null> {
   if (!(await SecureStore.isAvailableAsync())) return null;
   const stored = await SecureStore.getItemAsync(LAYOUT_KEY);
-  return stored === 'classic' || stored === 'plex' || stored === 'theater' ? stored : null;
+  return stored === 'classic' || stored === 'plex' || stored === 'theater' || stored === 'marquee' ? stored : null;
 }
 
 export async function saveLayoutPreference(layout: LayoutPreference): Promise<void> {
@@ -35,7 +35,7 @@ export async function saveLayoutPreference(layout: LayoutPreference): Promise<vo
 export async function loadPalettePreference(): Promise<PalettePreference | null> {
   if (!(await SecureStore.isAvailableAsync())) return null;
   const stored = await SecureStore.getItemAsync(PALETTE_KEY);
-  return ['classic', 'terminal', 'noirr', 'amber', 'giallo', 'silver', 'void', 'vhs', 'paper', 'tide', 'panoptic', 'redline', 'panovic', 'copper'].includes(stored ?? '')
+  return ['classic', 'terminal', 'noirr', 'amber', 'giallo', 'silver', 'void', 'vhs', 'paper', 'tide', 'panoptic', 'redline', 'panovic', 'copper', 'marquee'].includes(stored ?? '')
     ? stored as PalettePreference
     : null;
 }
