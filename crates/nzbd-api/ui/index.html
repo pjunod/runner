@@ -1122,16 +1122,20 @@ try {
     :root[data-layout="marquee"] header .badges { flex-direction: column; align-items: stretch; }
     :root[data-layout="marquee"] header .badge { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     :root[data-layout="marquee"] nav.tabs { position: fixed; left: 0; top: 72px; z-index: 40; width: 232px;
-      padding: 0 16px; flex-direction: column; gap: 2px; }
+      max-height: calc(100vh - 72px); overflow-y: auto; overscroll-behavior: contain;
+      padding: 0 16px; flex-direction: column; flex-wrap: nowrap; gap: 2px; }
+    :root[data-layout="marquee"] nav.tabs button { flex: none; }
     :root[data-layout="marquee"] nav.tabs button { height: 36px; padding: 0 12px; text-align: left; }
     :root[data-layout="marquee"] nav.tabs button::before { display: none; }
   }
   @media (min-width: 840px) and (max-width: 1199.98px) {
     :root[data-layout="marquee"] .wrap { padding: 24px 24px 48px 104px; }
+    /* The rail scrolls when the screen is shorter than its six
+       destinations (a landscape phone), so Settings is always reachable. */
     :root[data-layout="marquee"] nav.tabs { position: fixed; left: 0; top: 0; bottom: 0; z-index: 40; width: 80px;
-      padding: 16px 8px; flex-direction: column; gap: 4px; background: var(--panel);
-      border-right: 1px solid var(--line); }
-    :root[data-layout="marquee"] nav.tabs button { display: flex; flex-direction: column; align-items: center; gap: 4px;
+      padding: 16px 8px; flex-direction: column; flex-wrap: nowrap; gap: 4px; background: var(--panel);
+      border-right: 1px solid var(--line); overflow-y: auto; overscroll-behavior: contain; }
+    :root[data-layout="marquee"] nav.tabs button { flex: none; display: flex; flex-direction: column; align-items: center; gap: 4px;
       padding: 10px 2px 8px; font-size: 12px; }
     :root[data-layout="marquee"] nav.tabs button::before { width: 20px; height: 20px; }
   }
@@ -1160,8 +1164,12 @@ try {
   :root[data-layout="marquee"] .overview { margin: 0 0 16px; padding: 14px 20px; gap: 16px 32px;
     background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
   @media (min-width: 840px) {
-    :root[data-layout="marquee"] .overview { position: sticky; top: 0; z-index: 20; box-shadow: 0 -8px 0 0 var(--bg); }
     :root[data-layout="marquee"] .overview:not(.no-storage) { grid-template-columns: minmax(0, 1.1fr) minmax(300px, 1fr); }
+  }
+  /* Sticky only where the screen is tall enough to leave the queue most of
+     it: a landscape phone or a short window scrolls the strip away. */
+  @media (min-width: 840px) and (min-height: 600px) {
+    :root[data-layout="marquee"] .overview { position: sticky; top: 0; z-index: 20; box-shadow: 0 -8px 0 0 var(--bg); }
   }
   :root[data-layout="marquee"] .stats,
   :root[data-layout="marquee"] .overview.no-storage .stats { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 40px; }
