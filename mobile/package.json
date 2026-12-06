@@ -44,11 +44,11 @@
   "overrides": {
     "uuid": "11.1.1",
     "@expo/fingerprint": {
-      "minimatch": "^11.0.5"
+      "minimatch": "^11.0.10"
     },
     "deepmerge": "$deepmerge",
     "test-exclude@7": {
-      "minimatch": "11.0.9",
+      "minimatch": "11.0.10",
       "glob": "14.0.6"
     },
     "@jest/reporters": {
@@ -60,8 +60,12 @@
     "jest-runtime": {
       "glob": "14.0.6"
     },
-    "test-exclude@6": {
-      "glob": "7.2.3"
+    "babel-plugin-istanbul@6": {
+      "test-exclude": {
+        ".": "7.0.2",
+        "minimatch": "11.0.10",
+        "glob": "14.0.6"
+      }
     }
   },
   "expo": {
