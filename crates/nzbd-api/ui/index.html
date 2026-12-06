@@ -1285,6 +1285,17 @@ try {
   :root[data-layout="marquee"] #history-body > tr:not(.detail-tr) > td > .st.warn,
   :root[data-layout="marquee"] #history-body > tr.detail-tr .jd-head > .st.warn { --mq-mark: ""; padding-left: 20px; --mq-icon: var(--mq-i-stalled); }
 
+  /* Health: healthColor() writes an inline hsl() tuned for the older dark
+     palettes, which reads under 3:1 on Marquee's surfaces. Under Marquee
+     (layout or palette) the number is drawn in --ink and the health hue
+     moves to a dot beside it: `color` keeps the inline value, so the dot's
+     currentColor is still the health signal; only the glyph fill changes. */
+  :root:is([data-layout="marquee"], [data-palette="marquee"]) #queue-body .health[style*="color"] {
+    -webkit-text-fill-color: var(--ink); }
+  :root:is([data-layout="marquee"], [data-palette="marquee"]) #queue-body .health[style*="color"]::before {
+    content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%;
+    background: currentColor; vertical-align: 1px; }
+
   /* History, Files, Logs and Settings in the same language. */
   :root[data-layout="marquee"] #history-sync, :root[data-layout="marquee"] #logbox, :root[data-layout="marquee"] .cfg-card { border-radius: 12px; }
   :root[data-layout="marquee"] .cfg-card { margin-top: 16px; padding: 16px 20px 12px; }
