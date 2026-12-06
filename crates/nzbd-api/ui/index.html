@@ -168,6 +168,8 @@ try {
     --cockpit-glass:var(--panel);--cockpit-strong:var(--bg);--cockpit-glow:rgba(207,118,67,.28);
     --cockpit-shadow:0 4px 14px rgba(0,0,0,.8);--on-accent:#160b06;
   }
+  /* marquee:begin — every rule from here to marquee:end belongs to Marquee
+     and must be anchored on its layout or palette (tests/ui_contrast_harness.js). */
   /* Marquee (docs/MARQUEE_DESIGN_CONTRACT.md §2), Runner's blue-violet accent.
      Contract roles onto the page's existing variables: bg→--bg,
      surface→--panel, raised→--panel2 and --track, border→--line,
@@ -188,6 +190,7 @@ try {
     --muted:#656A79;--line:#DCDFE5;--accent:#4F46E5;--on-accent:#FFFFFF;--accent-text:#4338CA;
     --ok:#18794E;--warn:#8A5A00;--bad:#C5312A;--track:#ECEEF2;--radius:8px;
   }
+  /* marquee:end */
   * { box-sizing: border-box; }
   /* `hidden` is a promise the page makes to itself, and the UA stylesheet
      backs it with `display: none` — which ANY class rule setting `display`
@@ -1063,6 +1066,7 @@ try {
     .queue-table .acts { justify-content: flex-start; }
   }
 
+  /* marquee:begin — anchored on the Marquee layout or palette, to marquee:end. */
   /* Marquee layout (docs/MARQUEE_DESIGN_CONTRACT.md §3-§5): structure only.
      Every rule is scoped to data-layout="marquee", reads only the variables
      every palette defines (plus --accent-text, with --accent as the
@@ -1327,6 +1331,7 @@ try {
     :root[data-layout="marquee"] .cfg-grid > label.chk { padding-top: 12px; }
     :root[data-layout="marquee"] .cfg-grid > label.chk > input { justify-self: end; }
   }
+  /* marquee:end */
 </style>
 </head>
 <body>
