@@ -206,6 +206,22 @@ independently follows the system or forces Light/Dark. Void and VHS are
 midnight-only and say so in the menu. Switching any choice leaves live rows,
 the active tab, and open detail panels in place.
 
+**Marquee** is a trial layout and color scheme, offered in both pickers; pick
+either alone or both together, and pick any other entry to go back — nothing
+else changes and no restart is needed. The Marquee layout puts the
+destinations in a left sidebar with the server chips at its foot (an icon rail
+from 840 to 1199 px wide, a bottom bar on a phone), turns the stat tiles and
+storage panel into one status strip that stays in view while the queue
+scrolls, and gives the queue, History and Settings flat tables with
+sentence-case headings and status badges that pair an icon with the label.
+It adds a fourth choice, **Row density** (Compact, Default, Comfortable),
+shown only while the Marquee layout is selected; it sets a minimum row height
+of 32, 40 or 48 px, so a row that carries a second line of detail stays
+taller. The Marquee color scheme has light and dark variants with a
+blue-violet accent; every text color in it is tested at 4.5:1 or better
+against every surface it sits on. Settings are kept in this browser like the
+other three, under `nzbd-density` for the density.
+
 **Deleting is one click, and undoable.** There is no confirmation dialog
 anywhere in this UI. Click *delete* and the row is gone immediately; a
 toast in the corner offers **Undo** for 8 seconds. That works because the
