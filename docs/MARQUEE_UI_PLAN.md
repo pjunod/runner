@@ -67,9 +67,9 @@ cargo fmt --all --check && cargo test -p nzbd --test docs_index            # doc
 ## Progress
 
 - [x] Design reference and contract committed.
-- [ ] Task W — web.
-- [ ] Task M — mobile.
-- [ ] Integration, `STATUS.md` entry, static renderings.
+- [x] Task W — web: registries, CSS-only Marquee layout and palette, density preference, contrast harness. Rendered in headless Chrome at 1440, 1024 and 390 px, dark and light, with the API stubbed.
+- [x] Task M — mobile: registries, tokens, floating tab pill, status badges, full-width primary buttons. Typecheck and 329 tests pass. Not run on a device or simulator.
+- [x] Integration, `STATUS.md` entry, static renderings under `docs/renderings/marquee/`.
 - [ ] Adversarial review and corrections.
 - [ ] Final gates, merge, cleanup.
 
@@ -80,9 +80,49 @@ cargo fmt --all --check && cargo test -p nzbd --test docs_index            # doc
   repositories. Rename is one constant per client if he prefers another.
 - 2026-12-06 — Marquee's accents differ from the brand crimson on purpose
   (contract §2). The existing `noirr` palette is untouched.
+- 2026-12-06 — No batch bar. The queue has no row selection or bulk actions,
+  and adding them is behaviour, which the contract's non-goals rule out.
+- 2026-12-06 — Density is a fourth display preference, `nzbd-density`, read
+  only by Marquee rules. It sets a minimum row height and padding; with the
+  queue's existing detail lines kept, rows measure 66 · 74 · 82 px, not the
+  rendering's 32 · 40 · 48.
+- 2026-12-06 — Files, Probes and Logs keep their navigation positions on the
+  web page, and mobile keeps Queue · History · Logs; the contract's Runner
+  list omits them and forbids changing the list.
+- 2026-12-06 — Mobile's soft danger and accent fills drop from 14% to 7% in
+  Marquee light: danger text on the soft fill measured 4.16:1 and success
+  text 4.40:1. No contract colour changed.
+- 2026-12-06 — Android tablets get the centred top pill, not a navigation
+  rail; a rail would fork the screen structure.
+- 2026-12-06 — No version bump in this change; it ships with the next
+  release.
+
+## What differs from the rendering
+
+- No batch bar and no one-line rows, for the reasons above.
+- No "Queue" page heading: the page has no element for it.
+- Settings is not pinned to the bottom of the sidebar; the nav keeps the
+  page's order.
+- Built from the contract with no rendering: the icon rail, the phone bottom
+  bar, History, Files, Probes, Logs and Settings on the web page; every
+  mobile screen.
+
+## Found on the way, not fixed here
+
+- `healthColor()` writes an inline `hsl(… 62% 46%)`; in every light palette
+  its green end is about 2.9:1 on white. It is existing script, so it is its
+  own fix.
+- In the Plex layout on phones, the bottom bar covers the sticky Save bar
+  and the toasts.
+- `queue-render-test` › "collapsed groups retain heading and live totals…"
+  failed once in a full mobile run and passed in eight further runs; cause
+  not found.
 
 ## Execution log
 
 | Date | Task | Model · session | What happened |
 |---|---|---|---|
 | 2026-12-06 | Plan | Fable 5.2 · `session_01BCWLA32TDVMe4wRbGphidM` | Reference, contract and this plan written; tasks W and M dispatched |
+| 2026-12-06 | W | Opus 5.5 · same session | `929c866` · `b18ff36`; both harnesses pass, contrast harness 123 checks, unchanged-page pixel comparison clean |
+| 2026-12-06 | M | Opus 5.5 · same session | `1804e8f` · `293d0a3`; typecheck clean, 329 tests pass, no device run |
+| 2026-12-06 | Integration | Fable 5.2 · same session | Both tasks merged into `claude/marquee`; `STATUS.md` entry |

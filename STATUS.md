@@ -1,5 +1,36 @@
 # nzbd — Project Status
 
+## Marquee — a selectable layout and palette — 2026-12-06 (no version bump)
+
+**Status:** branch `claude/marquee`, draft PR #373, in adversarial review.
+Owner: Claude (Fable 5.2 coordinating, Opus 5.5 sessions building).
+
+The owner asked for the 2026-12-06 suite renderings to be built so he can
+try them and switch back. `Marquee` is now a choice in the layout and
+palette pickers of the web page and the mobile remote. Defaults, and every
+existing layout and palette, are unchanged. Design:
+[docs/MARQUEE_DESIGN_CONTRACT.md](docs/MARQUEE_DESIGN_CONTRACT.md); plan,
+decisions and gaps: [docs/MARQUEE_UI_PLAN.md](docs/MARQUEE_UI_PLAN.md);
+standing UI rules: [docs/UI_DESIGN_REFERENCE.md](docs/UI_DESIGN_REFERENCE.md).
+
+Web: CSS only, scoped to `data-layout="marquee"` and the Marquee palette, on
+the DOM the other layouts already render. No renderer, API or SSE change. A
+new `nzbd-density` preference (compact · default · comfortable) is read only
+by Marquee rules. Mobile: floating tab pill, status badges with glyph and
+label, full-width primary buttons.
+
+Verified: both UI harnesses pass unmodified (`ui dom ok: 1034 assertions`);
+the new contrast harness passes 123 checks and was shown to fail on a bad
+value; mobile typecheck and 329 tests pass. In headless Chrome, Classic, Plex
+and Theater render pixel-identical before and after, and Marquee → Classic
+through the picker matches a fresh Classic render. Not verified: the mobile
+app on a device or simulator; the web page against a live daemon (API calls
+were stubbed, SSE not exercised).
+
+Known gaps against the rendering: no batch bar (the queue has no row
+selection, and adding it is behaviour); queue rows are 66 · 74 · 82 px, not
+32 · 40 · 48, because the existing detail lines are kept.
+
 ## Quota refusal carries the indexer's retry time — 2026-11-25 (0.9.10)
 
 **Status:** branch `codex/fetch-retry-at`, PR open, not merged. Owner:
