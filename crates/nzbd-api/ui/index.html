@@ -1167,9 +1167,18 @@ try {
     :root[data-layout="marquee"] .overview:not(.no-storage) { grid-template-columns: minmax(0, 1.1fr) minmax(300px, 1fr); }
   }
   /* Sticky only where the screen is tall enough to leave the queue most of
-     it: a landscape phone or a short window scrolls the strip away. */
+     it: a landscape phone or a short window scrolls the strip away. Sticky
+     chrome never hides keyboard focus: the scroll padding is the measured
+     height of the strip at the top and of Settings' Save bar at the foot
+     (--mq-strip, --mq-save, set by trackMarqueeChrome), plus the bottom
+     bar below 840 px. */
+  :root[data-layout="marquee"] { scroll-padding-bottom: calc(var(--mq-save, 0px) + 16px); }
   @media (min-width: 840px) and (min-height: 600px) {
+    :root[data-layout="marquee"] { scroll-padding-top: calc(var(--mq-strip, 0px) + 16px); }
     :root[data-layout="marquee"] .overview { position: sticky; top: 0; z-index: 20; box-shadow: 0 -8px 0 0 var(--bg); }
+  }
+  @media (max-width: 839.98px) {
+    :root[data-layout="marquee"] { scroll-padding-bottom: calc(var(--mq-bar) + var(--mq-save, 0px) + 16px + env(safe-area-inset-bottom)); }
   }
   :root[data-layout="marquee"] .stats,
   :root[data-layout="marquee"] .overview.no-storage .stats { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 40px; }
@@ -1793,6 +1802,32 @@ function displayMode(palette, appearance) {
   catch { return "dark"; }
 }
 let CURRENT_DISPLAY = null;
+// Marquee's sticky chrome is as tall as its content: the status strip has
+// a row per storage path, and Settings' Save bar carries its message. The
+// page's scroll padding follows their measured heights, so a control that
+// takes keyboard focus is scrolled clear of them, not under them (design
+// reference §2, WCAG 2.4.11). Only Marquee CSS reads --mq-strip and
+// --mq-save; leaving Marquee removes them.
+let chromeObserver = null;
+function trackMarqueeChrome(on) {
+  const root = document.documentElement;
+  if (!on) {
+    if (chromeObserver) {
+      chromeObserver.disconnect(); chromeObserver = null;
+      root.style.removeProperty("--mq-strip"); root.style.removeProperty("--mq-save");
+    }
+    return;
+  }
+  const strip = document.querySelector(".overview"), save = document.querySelector(".cfg-bar.sticky");
+  if (chromeObserver || !strip || !save || typeof ResizeObserver !== "function") return;
+  const px = (el) => Math.ceil(el.getBoundingClientRect().height) + "px";
+  chromeObserver = new ResizeObserver(() => {
+    root.style.setProperty("--mq-strip", px(strip));
+    root.style.setProperty("--mq-save", px(save));
+  });
+  chromeObserver.observe(strip);
+  chromeObserver.observe(save);
+}
 function applyDisplay(settings) {
   CURRENT_DISPLAY = settings;
   const root = document.documentElement;
@@ -1802,6 +1837,7 @@ function applyDisplay(settings) {
   root.dataset.mode = mode;
   root.dataset.density = settings.density;
   root.style.colorScheme = mode;
+  trackMarqueeChrome(settings.layout === "marquee");
   $("display-layout").value = settings.layout;
   $("display-density").value = settings.density;
   $("display-palette").value = settings.palette;
