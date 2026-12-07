@@ -172,25 +172,82 @@ impl SpeedMeter {
     }
 }
 
-/// Fold one drain of attributed wire bytes into a per-entity EMA map
-/// (values in B/s). `secs` is the wall time the drain covers — the
-/// instantaneous rate is bytes ÷ secs, so a delayed tick folds the same
-/// rate a punctual one would have. Entities absent from the drain decay
-/// toward zero instead of freezing at their last value.
-pub fn fold_wire_ema(
-    ema: &mut std::collections::HashMap<u32, f64>,
-    drained: &std::collections::HashMap<u32, u64>,
-    secs: f64,
-) {
-    const ALPHA: f64 = 1.0 / 5.0;
-    let secs = secs.max(1e-3);
-    for (id, e) in ema.iter_mut() {
-        let inst = drained.get(id).copied().unwrap_or(0) as f64 / secs;
-        *e += ALPHA * (inst - *e);
+/// How much wire history a displayed rate averages over.
+pub const WIRE_WINDOW_SECS: f64 = 5.0;
+
+/// Per-entity wire rates (B/s) over a short sliding window of time-stamped
+/// drains: bytes moved in the window ÷ the wall time the window covers.
+///
+/// This replaced a per-tick EMA (alpha 1/5). An EMA never reaches zero: when
+/// a download ended, its rate decayed geometrically for a minute or more,
+/// showing traffic that was not happening (field report 2026-12-06: "the
+/// counter trickles down to zero … even though no data is being
+/// downloaded"). A window is exact instead — an entity that moved no bytes
+/// in the last [`WIRE_WINDOW_SECS`] has no rate at all, and one that moved
+/// bytes shows their true average. Drains carry their measured duration, so
+/// a late owner tick still cannot inflate a rate.
+pub struct WireWindow {
+    span: f64,
+    drains: std::collections::VecDeque<Drained>,
+}
+
+impl Default for WireWindow {
+    fn default() -> Self {
+        Self::new(WIRE_WINDOW_SECS)
     }
-    for (id, bytes) in drained {
-        ema.entry(*id)
-            .or_insert_with(|| *bytes as f64 / secs * ALPHA);
+}
+
+impl WireWindow {
+    pub fn new(span_secs: f64) -> WireWindow {
+        WireWindow {
+            span: span_secs.max(1e-3),
+            drains: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Add the newest drain and forget drains older than the window. The
+    /// newest drain is always kept, so one long (late) tick still yields
+    /// its own exact rate.
+    pub fn push(&mut self, drained: Drained) {
+        self.drains.push_back(drained);
+        let mut covered: f64 = self.drains.iter().map(|d| d.secs).sum();
+        while self.drains.len() > 1 {
+            let oldest = self.drains.front().map_or(0.0, |d| d.secs);
+            if covered - oldest < self.span {
+                break;
+            }
+            covered -= oldest;
+            self.drains.pop_front();
+        }
+    }
+
+    fn rates(
+        &self,
+        pick: impl Fn(&Drained) -> &std::collections::HashMap<u32, u64>,
+    ) -> std::collections::HashMap<u32, u64> {
+        let secs = self.drains.iter().map(|d| d.secs).sum::<f64>().max(1e-3);
+        let mut bytes = std::collections::HashMap::<u32, u64>::new();
+        for d in &self.drains {
+            for (id, n) in pick(d) {
+                *bytes.entry(*id).or_insert(0) += n;
+            }
+        }
+        bytes
+            .into_iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(id, n)| (id, (n as f64 / secs) as u64))
+            .collect()
+    }
+
+    /// B/s per job over the window. Jobs that moved nothing are absent.
+    pub fn per_job(&self) -> std::collections::HashMap<u32, u64> {
+        self.rates(|d| &d.per_job)
+    }
+
+    /// B/s per news server over the window — the same bytes as
+    /// [`WireWindow::per_job`], sliced by provider.
+    pub fn per_server(&self) -> std::collections::HashMap<u32, u64> {
+        self.rates(|d| &d.per_server)
     }
 }
 
@@ -282,36 +339,62 @@ mod tests {
         assert_eq!(d.per_server[&11], 300);
     }
 
-    #[test]
-    fn ema_converges_to_the_true_rate_at_any_cadence() {
-        use std::collections::HashMap;
-        // 1000 B/s arriving as punctual 1 s drains…
-        let mut punctual = HashMap::new();
-        let d1 = HashMap::from([(1u32, 1000u64)]);
-        for _ in 0..60 {
-            fold_wire_ema(&mut punctual, &d1, 1.0);
+    fn drain(secs: f64, job: &[(u32, u64)], server: &[(u32, u64)]) -> Drained {
+        Drained {
+            secs,
+            per_job: job.iter().copied().collect(),
+            per_server: server.iter().copied().collect(),
         }
-        // …and the same 1000 B/s arriving as delayed 2.5 s drains.
-        let mut late = HashMap::new();
-        let d2 = HashMap::from([(1u32, 2500u64)]);
-        for _ in 0..60 {
-            fold_wire_ema(&mut late, &d2, 2.5);
-        }
-        assert!((punctual[&1] - 1000.0).abs() < 1.0, "{}", punctual[&1]);
-        assert!((late[&1] - 1000.0).abs() < 1.0, "{}", late[&1]);
     }
 
     #[test]
-    fn ema_decays_when_an_entity_goes_quiet() {
-        use std::collections::HashMap;
-        let mut ema = HashMap::from([(1u32, 1000.0f64)]);
-        let empty = HashMap::new();
-        for _ in 0..30 {
-            fold_wire_ema(&mut ema, &empty, 1.0);
+    fn window_rate_is_exact_at_any_cadence() {
+        // 1000 B/s as punctual 1 s drains…
+        let mut punctual = WireWindow::default();
+        for _ in 0..10 {
+            punctual.push(drain(1.0, &[(1, 1000)], &[(7, 1000)]));
         }
-        assert!(
-            ema[&1] < 2.0,
-            "a quiet job decays toward 0, not a frozen rate"
-        );
+        // …and as delayed 2.5 s drains.
+        let mut late = WireWindow::default();
+        for _ in 0..10 {
+            late.push(drain(2.5, &[(1, 2500)], &[(7, 2500)]));
+        }
+        assert_eq!(punctual.per_job()[&1], 1000);
+        assert_eq!(late.per_job()[&1], 1000);
+        assert_eq!(punctual.per_server()[&7], 1000);
+        // The very first drain already reports the true rate (the EMA
+        // started at a fifth of it and climbed).
+        let mut first = WireWindow::default();
+        first.push(drain(1.0, &[(1, 1000)], &[]));
+        assert_eq!(first.per_job()[&1], 1000);
+    }
+
+    #[test]
+    fn rate_is_zero_once_the_window_passes_without_traffic() {
+        let mut w = WireWindow::default();
+        for _ in 0..30 {
+            w.push(drain(1.0, &[(1, 50_000_000)], &[(7, 50_000_000)]));
+        }
+        // Traffic stops. Within the window the average falls…
+        for _ in 0..4 {
+            w.push(drain(1.0, &[], &[]));
+        }
+        assert!(w.per_job()[&1] < 50_000_000);
+        // …and once a full window has passed with no bytes there is no
+        // rate at all — not a geometric tail that takes a minute to fade.
+        w.push(drain(1.0, &[], &[]));
+        assert!(w.per_job().is_empty(), "{:?}", w.per_job());
+        assert!(w.per_server().is_empty(), "{:?}", w.per_server());
+    }
+
+    #[test]
+    fn job_and_server_slices_sum_to_the_same_rate() {
+        let mut w = WireWindow::default();
+        w.push(drain(1.0, &[(1, 600), (2, 400)], &[(7, 700), (8, 300)]));
+        w.push(drain(1.0, &[(1, 1000)], &[(7, 1000)]));
+        let jobs: u64 = w.per_job().values().sum();
+        let servers: u64 = w.per_server().values().sum();
+        assert_eq!(jobs, servers);
+        assert_eq!(jobs, 1000);
     }
 }

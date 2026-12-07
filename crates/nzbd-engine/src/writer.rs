@@ -414,6 +414,27 @@ impl RangeIndex {
         self.ranges.push(range);
     }
 
+    /// The end of the contiguous run of reserved ranges starting at `from`
+    /// (`from` itself when no range starts there). An index that fell back
+    /// to the scan never advances: its ranges are not known to be disjoint.
+    fn contiguous_end(&self, from: u64) -> u64 {
+        if self.scan {
+            return from;
+        }
+        let mut end = from;
+        while let Some(next) = self
+            .by_offset
+            .get(&end)
+            .and_then(|&slot| self.ranges[slot].end())
+        {
+            if next <= end {
+                break;
+            }
+            end = next;
+        }
+        end
+    }
+
     /// `(duplicate, conflict)` exactly as the scan defines them: a duplicate is
     /// an identical reserved range; a conflict is a different range with the
     /// same segment number or an overlapping extent.
@@ -545,9 +566,114 @@ impl PendingWrites {
     }
 }
 
+/// The incremental producer read that trails this writer's acknowledged
+/// prefix (`ProducerCursor`, RENAME_PERFORMANCE_PLAN.md §2.1). The writer
+/// raises the watermark only over its contiguous run of synced, reserved —
+/// hence never rewritten — ranges; the cursor hashes up to it on a blocking
+/// worker, holding no thread while it waits. A faulted cursor yields `None`
+/// and finalize falls back to the full producer read.
+struct ProducerFeed {
+    watermark: tokio::sync::watch::Sender<u64>,
+    cancel: tokio_util::sync::CancellationToken,
+    task: tokio::task::JoinHandle<Option<nzbd_state::artifacts::writer_naming::ProducerCursor>>,
+}
+
+impl ProducerFeed {
+    /// `stop` is the writer's own token: cancelling the writer interrupts
+    /// the cursor mid-read, so a pause or removal never waits on a backlog.
+    fn spawn(
+        part: PathBuf,
+        writer: Identity,
+        naming: bool,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> ProducerFeed {
+        use nzbd_state::artifacts::writer_naming::ProducerCursor;
+        let (watermark, mut rx) = tokio::sync::watch::channel(0u64);
+        let cancel = stop.child_token();
+        let stop = cancel.clone();
+        let task = tokio::spawn(async move {
+            let opened =
+                tokio::task::spawn_blocking(move || ProducerCursor::open(&part, &writer, naming))
+                    .await;
+            let mut cursor = match opened {
+                Ok(Ok(cursor)) => cursor,
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, "producer cursor unavailable; finalize reads in full");
+                    return None;
+                }
+                Err(_) => return None,
+            };
+            while rx.changed().await.is_ok() {
+                let target = *rx.borrow_and_update();
+                let stop = stop.clone();
+                let advanced = tokio::task::spawn_blocking(move || {
+                    let result = cursor.advance_to(target, &|| {
+                        if stop.is_cancelled() {
+                            Err(std::io::ErrorKind::Interrupted.into())
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    (cursor, result)
+                })
+                .await;
+                match advanced {
+                    Ok((next, Ok(()))) => cursor = next,
+                    Ok((_, Err(error))) => {
+                        tracing::debug!(%error, "producer cursor faulted; finalize reads in full");
+                        return None;
+                    }
+                    Err(_) => return None,
+                }
+            }
+            Some(cursor)
+        });
+        ProducerFeed {
+            watermark,
+            cancel,
+            task,
+        }
+    }
+
+    /// Stop feeding and take the cursor back once its current read ends.
+    async fn close(self) -> Option<nzbd_state::artifacts::writer_naming::ProducerCursor> {
+        drop(self.watermark);
+        self.task.await.ok().flatten()
+    }
+
+    /// Abandon the cursor and join its worker (the writer never reports
+    /// itself stopped while a read of its file is still in flight).
+    async fn shutdown(self) {
+        self.cancel.cancel();
+        let _ = self.close().await;
+    }
+}
+
 // The task owns one writer actor; keep its bounded plumbing explicit here.
 #[allow(clippy::too_many_arguments)]
 async fn writer_task(
+    job: JobId,
+    file_id: FileId,
+    dir: PathBuf,
+    final_name: String,
+    rx: mpsc::Receiver<WriteCmd>,
+    engine_tx: mpsc::Sender<EngineMsg>,
+    stop: tokio_util::sync::CancellationToken,
+    scope: WriterScope,
+    scoped: bool,
+) {
+    let mut feed = None;
+    writer_task_inner(
+        job, file_id, dir, final_name, rx, engine_tx, stop, scope, scoped, &mut feed,
+    )
+    .await;
+    if let Some(feed) = feed.take() {
+        feed.shutdown().await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn writer_task_inner(
     job: JobId,
     file_id: FileId,
     dir: PathBuf,
@@ -557,6 +683,7 @@ async fn writer_task(
     stop: tokio_util::sync::CancellationToken,
     scope: WriterScope,
     scoped: bool,
+    feed: &mut Option<ProducerFeed>,
 ) {
     let report = Reporter {
         job,
@@ -680,7 +807,35 @@ async fn writer_task(
     // full-coverage checkpoint.
     let mut file_size_hint = 0u64;
     let mut deferred = None;
+    // Bytes from 0 covered by acknowledged ranges, as last handed to the
+    // producer cursor. A cursor that faulted is not restarted.
+    let mut acknowledged = 0u64;
+    let mut feed_faulted = false;
     loop {
+        // With no pending facts every reserved range is written and synced
+        // (or was proven by an earlier run): its contiguous prefix is safe
+        // for the producer cursor to read, because reserved ranges are never
+        // written again.
+        if pending.facts.is_empty() && !published_only && !feed_faulted && !stop.is_cancelled() {
+            let end = ranges.contiguous_end(acknowledged);
+            if end > acknowledged {
+                if let (Some(identity), Some(_)) = (&expected, &out) {
+                    acknowledged = end;
+                    let current = feed.get_or_insert_with(|| {
+                        ProducerFeed::spawn(
+                            part_path.clone(),
+                            identity.clone(),
+                            scope.collect_naming,
+                            &stop,
+                        )
+                    });
+                    if current.watermark.send(acknowledged).is_err() {
+                        // The cursor already gave up; finalize reads in full.
+                        feed_faulted = true;
+                    }
+                }
+            }
+        }
         // Accumulate a contiguous run of segments into one checkpoint. A
         // control command, a due checkpoint (bytes, full coverage or age),
         // a closed queue or cancellation flushes the accepted run before
@@ -960,6 +1115,7 @@ async fn writer_task(
                     &final_path,
                     &mut out,
                     &expected,
+                    feed,
                     FinalizeOptions {
                         file_size,
                         combined_crc,
@@ -1087,6 +1243,62 @@ async fn verify_complete(
     .map_err(std::io::Error::other)?
 }
 
+/// Settle the producer read from the cursor that trailed the download: only
+/// the bytes past its watermark are read now. Same hooks, cancellation and
+/// naming preparation as [`verify_complete`].
+async fn finish_incremental(
+    cursor: nzbd_state::artifacts::writer_naming::ProducerCursor,
+    sealed: &Identity,
+    size: u64,
+    crc: u32,
+    options: &FinalizeOptions,
+) -> std::io::Result<Option<nzbd_state::artifacts::writer_naming::ProducerRead>> {
+    let sealed = sealed.clone();
+    let cancel = options.cancellation.clone();
+    let inventory = options.naming_inventory.clone();
+    #[cfg(test)]
+    let hook = options.naming_test_hook.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Some(inventory) = inventory {
+            inventory.prepare_writer_naming();
+        }
+        #[cfg(test)]
+        if let Some(hook) = &hook {
+            hook("incremental");
+        }
+        let prefix = cursor.position();
+        let started = std::time::Instant::now();
+        let result = cursor.finish(&sealed, size, crc, &|| {
+            #[cfg(test)]
+            if let Some(hook) = &hook {
+                hook("scan");
+            }
+            if cancel.is_cancelled() {
+                Err(std::io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(())
+            }
+        });
+        tracing::debug!(
+            size,
+            prefix,
+            tail = size.saturating_sub(prefix),
+            ms = started.elapsed().as_millis() as u64,
+            ok = result.is_ok(),
+            "producer read settled from the incremental cursor"
+        );
+        #[cfg(test)]
+        if result.as_ref().is_ok_and(|naming| naming.is_some()) {
+            if let Some(hook) = &hook {
+                hook("after_crc");
+            }
+        }
+        result
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 async fn publish_naming(
     naming: Option<nzbd_state::artifacts::writer_naming::ProducerRead>,
     path: &Path,
@@ -1102,12 +1314,17 @@ async fn publish_naming(
         .flatten()
 }
 
+// Finalize consumes the writer's descriptors and its producer feed.
+#[allow(clippy::too_many_arguments)]
 async fn finalize(
     dir: &Path,
     part: &Path,
     final_path: &Path,
     out: &mut Option<File>,
     expected: &Option<Identity>,
+    // Left in place on every early error so the writer joins it before it
+    // reports itself stopped; taken only where it is closed or shut down.
+    feed: &mut Option<ProducerFeed>,
     options: FinalizeOptions,
 ) -> std::io::Result<(
     Identity,
@@ -1157,8 +1374,31 @@ async fn finalize(
         return Err(identity_error());
     }
     let naming = if let Some(crc) = combined_crc {
-        verify_complete(part, &identity, file_size, crc, &options).await?
+        let cursor = match feed.take() {
+            Some(feed) => feed.close().await,
+            None => None,
+        };
+        match cursor {
+            Some(cursor) => {
+                match finish_incremental(cursor, &identity, file_size, crc, &options).await {
+                    Ok(naming) => naming,
+                    Err(error) if options.cancellation.is_cancelled() => return Err(error),
+                    Err(error) => {
+                        tracing::warn!(
+                            file = %part.display(),
+                            %error,
+                            "incremental producer read did not settle; verifying with a full read"
+                        );
+                        verify_complete(part, &identity, file_size, crc, &options).await?
+                    }
+                }
+            }
+            None => verify_complete(part, &identity, file_size, crc, &options).await?,
+        }
     } else {
+        if let Some(feed) = feed.take() {
+            feed.shutdown().await;
+        }
         None
     };
     let publication = async {
@@ -1494,6 +1734,98 @@ mod tests {
             })
         ));
         assert_eq!(std::fs::read(tmp.path().join("done")).unwrap(), b"data");
+    }
+
+    /// A file whose segments arrive out of order is hashed while it
+    /// downloads: finalize settles from the incremental cursor (not a fresh
+    /// full read), publishes the exact bytes and returns naming evidence. A
+    /// wrong combined CRC still fails — the cursor falls back to the full
+    /// read, which reaches the same verdict.
+    #[tokio::test]
+    async fn finalize_settles_from_the_incremental_cursor() {
+        for wrong_crc in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let tracker = TaskTracker::new();
+            let (tx, mut events) = channel(64);
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+            let record = seen.clone();
+            let writer = spawn_writer_scoped(
+                &tracker,
+                JobId(1),
+                FileId(2),
+                tmp.path().into(),
+                "done".into(),
+                tx,
+                WriterScope {
+                    collect_naming: true,
+                    naming_test_hook: Some(std::sync::Arc::new(move |stage| {
+                        record.lock().unwrap().push(stage)
+                    })),
+                    ..Default::default()
+                },
+            );
+            const SEG: usize = 64 * 1024;
+            let data: Vec<u8> = (0..4 * SEG).map(|i| (i * 7 % 253) as u8).collect();
+            for seg in [2usize, 1, 4, 3] {
+                let bytes = data[(seg - 1) * SEG..seg * SEG].to_vec();
+                writer
+                    .tx
+                    .send(WriteCmd::Segment {
+                        seg_number: seg as u32,
+                        offset: ((seg - 1) * SEG) as u64,
+                        crc: crc32fast::hash(&bytes),
+                        data: bytes,
+                        file_size: data.len() as u64,
+                        server: ServerId(1),
+                    })
+                    .await
+                    .unwrap();
+                naming_writer_event(&mut events).await.unwrap();
+            }
+            let crc = crc32fast::hash(&data) ^ u32::from(wrong_crc);
+            writer
+                .tx
+                .send(WriteCmd::Finalize {
+                    file_size: data.len() as u64,
+                    combined_crc: Some(crc),
+                })
+                .await
+                .unwrap();
+            let fact = naming_writer_event(&mut events).await;
+            assert!(
+                seen.lock().unwrap().contains(&"incremental"),
+                "finalize used the cursor: {:?}",
+                seen.lock().unwrap()
+            );
+            if wrong_crc {
+                assert!(
+                    !matches!(
+                        fact,
+                        Some(EngineMsg::ScopedWriter {
+                            fact: WriterFact::Finalized { ok: true, .. },
+                            ..
+                        })
+                    ),
+                    "a wrong CRC never publishes"
+                );
+                assert!(!tmp.path().join("done").exists());
+            } else {
+                assert!(matches!(
+                    fact,
+                    Some(EngineMsg::ScopedWriter {
+                        fact: WriterFact::Finalized {
+                            ok: true,
+                            naming: Some(_),
+                            ..
+                        },
+                        ..
+                    })
+                ));
+                assert_eq!(std::fs::read(tmp.path().join("done")).unwrap(), data);
+            }
+            tracker.close();
+            tracker.wait().await;
+        }
     }
 
     /// Writes segments out of order with a gap, finalizes, and checks the

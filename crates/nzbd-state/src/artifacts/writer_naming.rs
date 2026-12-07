@@ -201,6 +201,166 @@ pub fn verify_producer_read(
     }))
 }
 
+/// The producer read, taken incrementally while the file downloads instead
+/// of in one pass after the last byte (field report 2026-12-06: a 4.94 GB
+/// file sat ~73 s in "Downloading" on a 68 MB/s GlusterFS payload volume,
+/// re-reading every byte before post-processing could start).
+///
+/// The cursor reads strictly in order and only up to a caller-supplied
+/// watermark. The caller (the file's writer) may raise the watermark only
+/// over bytes it has **acknowledged** — written and covered by a successful
+/// `fdatasync` — and that it will **never write again** in this generation
+/// (reserved ranges are written exactly once; duplicates are skipped and
+/// overlaps rejected). Under that contract, a byte read here equals the byte
+/// on disk at finalize: our own later writes touch other ranges only, which
+/// is why the per-range argument replaces the whole-file before/after mtime
+/// check for the prefix. The final tail is still read under the strict
+/// identity rule: [`ProducerCursor::finish`] requires the file to be exactly
+/// the sealed (post-finalize-sync) object through the end of the tail read.
+///
+/// The cursor can only make a correct result faster. Any fault — an error,
+/// a different object, a mismatch — is reported and the caller falls back to
+/// [`verify_producer_read`], which decides on a full read as before.
+pub struct ProducerCursor {
+    file: File,
+    object: Identity,
+    read: u64,
+    naming: bool,
+    crc: crc32fast::Hasher,
+    md5: Md5,
+    prefix: Md5,
+    sha: sha2::Sha256,
+}
+
+impl std::fmt::Debug for ProducerCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProducerCursor")
+            .field("object", &self.object)
+            .field("read", &self.read)
+            .field("naming", &self.naming)
+            .finish()
+    }
+}
+
+impl ProducerCursor {
+    /// Open `path` for an incremental read. `writer` is the identity the
+    /// writer holds for the same file: the cursor must read that object.
+    pub fn open(path: &Path, writer: &Identity, naming: bool) -> io::Result<ProducerCursor> {
+        let file = crate::fileops::open(path).map_err(io::Error::other)?;
+        let object = fs::identity_for_file(&file).map_err(io::Error::other)?;
+        if !complete(&object) || !object.same_object(writer) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "producer cursor opened a different object",
+            ));
+        }
+        Ok(ProducerCursor {
+            file,
+            object,
+            read: 0,
+            naming,
+            crc: crc32fast::Hasher::new(),
+            md5: Md5::new(),
+            prefix: Md5::new(),
+            sha: sha2::Sha256::new(),
+        })
+    }
+
+    /// Bytes hashed so far (always a prefix of the file).
+    pub fn position(&self) -> u64 {
+        self.read
+    }
+
+    /// Hash `[position, end)`. Every byte in that span must already be
+    /// acknowledged and immutable (see the type docs).
+    pub fn advance_to(
+        &mut self,
+        end: u64,
+        checkpoint: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        if end <= self.read {
+            return Ok(());
+        }
+        self.file.seek(io::SeekFrom::Start(self.read))?;
+        let mut buffer = vec![0u8; 1 << 20];
+        while self.read < end {
+            checkpoint()?;
+            let want = (end - self.read).min(buffer.len() as u64) as usize;
+            let n = self.file.read(&mut buffer[..want])?;
+            crate::fileops::payload_read(n);
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "producer cursor read past the end of the file",
+                ));
+            }
+            let chunk = &buffer[..n];
+            self.crc.update(chunk);
+            if self.naming {
+                self.md5.update(chunk);
+                self.sha.update(chunk);
+                let remaining = 16384u64.saturating_sub(self.read) as usize;
+                self.prefix.update(&chunk[..n.min(remaining)]);
+            }
+            self.read += n as u64;
+        }
+        let now = fs::identity_for_file(&self.file).map_err(io::Error::other)?;
+        if !now.same_object(&self.object) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "producer cursor object changed",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Read the tail and settle the result exactly as [`verify_producer_read`]
+    /// would: `sealed` is the identity after the finalize `fdatasync`, and the
+    /// file must keep that strict identity through the end of the tail read.
+    pub fn finish(
+        mut self,
+        sealed: &Identity,
+        expected_size: u64,
+        expected_crc: u32,
+        checkpoint: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<Option<ProducerRead>> {
+        let mismatch = |what: &'static str| io::Error::new(io::ErrorKind::InvalidData, what);
+        let before = fs::identity_for_file(&self.file).map_err(io::Error::other)?;
+        if !strict_identity(&before, sealed)
+            || !sealed.same_object(&self.object)
+            || sealed.bytes != expected_size
+            || self.read > expected_size
+        {
+            return Err(mismatch("producer cursor: sealed identity changed"));
+        }
+        let permit = (self.naming && expected_size > 0)
+            .then(DescriptorPermit::acquire)
+            .flatten();
+        self.advance_to(expected_size, checkpoint)?;
+        // Exactly the end of the file: nothing more to read.
+        let mut probe = [0u8; 1];
+        if self.file.read(&mut probe)? != 0 {
+            return Err(mismatch("producer cursor: file grew"));
+        }
+        checkpoint()?;
+        let after = fs::identity_for_file(&self.file).map_err(io::Error::other)?;
+        if self.read != expected_size
+            || !strict_identity(&after, sealed)
+            || self.crc.finalize() != expected_crc
+        {
+            return Err(mismatch("producer CRC or identity changed"));
+        }
+        Ok(permit.map(|permit| ProducerRead {
+            file: self.file,
+            original: sealed.clone(),
+            md5_full: self.md5.finalize().into(),
+            md5_prefix: self.prefix.finalize().into(),
+            sha256: format!("{:x}", self.sha.finalize()),
+            _permit: permit,
+        }))
+    }
+}
+
 impl ProducerRead {
     pub fn published(self, path: &Path, post_identity: &Identity) -> Option<PublishedProducerRead> {
         let held = fs::identity_for_file(&self.file).ok()?;
@@ -581,6 +741,94 @@ mod tests {
             writer_generation: 10,
         }
     }
+    /// The incremental cursor settles to exactly the evidence one full
+    /// sequential read produces, and finalize reads only the tail past the
+    /// acknowledged watermark — that is the minute it saves.
+    #[test]
+    fn producer_cursor_matches_the_full_read_and_reads_only_the_tail() {
+        let _serial = SERIAL.lock().unwrap();
+        let (_temp, _inventory, source) = fixture();
+        let path = source.join("data");
+        let bytes: Vec<u8> = (0..300_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let writer = crate::fileops::identity(&crate::fileops::open(&path).unwrap()).unwrap();
+        let full = verify_producer_read(
+            File::open(&path).unwrap(),
+            bytes.len() as u64,
+            crc32fast::hash(&bytes),
+            true,
+            &|| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+
+        let mut cursor = ProducerCursor::open(&path, &writer, true).unwrap();
+        cursor.advance_to(10_000, &|| Ok(())).unwrap();
+        cursor.advance_to(5_000, &|| Ok(())).unwrap(); // never moves back
+        cursor.advance_to(250_000, &|| Ok(())).unwrap();
+        assert_eq!(cursor.position(), 250_000);
+        crate::fileops::PAYLOAD_READ_BYTES.with(|count| count.set(0));
+        let sealed = crate::fileops::identity(&crate::fileops::open(&path).unwrap()).unwrap();
+        let read = cursor
+            .finish(
+                &sealed,
+                bytes.len() as u64,
+                crc32fast::hash(&bytes),
+                &|| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::fileops::PAYLOAD_READ_BYTES.with(|count| count.get()),
+            50_000,
+            "finalize reads only the tail"
+        );
+        assert_eq!(read.md5_full, full.md5_full);
+        assert_eq!(read.md5_prefix, full.md5_prefix);
+        assert_eq!(read.sha256, full.sha256);
+    }
+
+    /// The cursor never decides a success it cannot prove: a wrong CRC, a
+    /// file changed after sealing, or a different object is an error (the
+    /// writer then falls back to the full read).
+    #[test]
+    fn producer_cursor_refuses_what_it_cannot_prove() {
+        let _serial = SERIAL.lock().unwrap();
+        let (_temp, _inventory, source) = fixture();
+        let path = source.join("data");
+        let bytes = vec![9u8; 70_000];
+        std::fs::write(&path, &bytes).unwrap();
+        let identity = || crate::fileops::identity(&crate::fileops::open(&path).unwrap()).unwrap();
+        let writer = identity();
+        let crc = crc32fast::hash(&bytes);
+
+        let cursor = ProducerCursor::open(&path, &writer, false).unwrap();
+        assert!(cursor
+            .finish(&identity(), bytes.len() as u64, crc ^ 1, &|| Ok(()))
+            .is_err());
+
+        // Sealed, then modified before the tail read: strict identity fails.
+        let mut cursor = ProducerCursor::open(&path, &writer, false).unwrap();
+        cursor.advance_to(1_000, &|| Ok(())).unwrap();
+        let sealed = identity();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.seek(io::SeekFrom::Start(60_000)).unwrap();
+            file.write_all(&[9u8; 16]).unwrap();
+            file.sync_all().unwrap();
+        }
+        assert!(cursor
+            .finish(&sealed, bytes.len() as u64, crc, &|| Ok(()))
+            .is_err());
+
+        // A different object at the same path is refused at open.
+        let other = source.join("other");
+        std::fs::write(&other, &bytes).unwrap();
+        assert!(ProducerCursor::open(&other, &writer, false).is_err());
+    }
+
     #[test]
     fn producer_crc_is_required_and_scan_is_single_pass_without_optional_evidence() {
         let _serial = SERIAL.lock().unwrap();

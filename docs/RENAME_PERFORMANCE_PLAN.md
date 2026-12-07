@@ -47,7 +47,34 @@ Re-verify these existing interfaces at implementation time:
 
 Keep CRC-before-publication ordering. In its existing sequential read,
 optionally compute full MD5, first-16-KiB MD5 and SHA-256 alongside CRC.
-Retain the stable original read identity and descriptor. Record the later
+Retain the stable original read identity and descriptor.
+
+**Amendment (2026-12-06): the sequential read trails the download.** A
+single read after the last byte serialized a whole-file pass in front of
+post-processing (4.94 GB at 68 MB/s on GlusterFS: ~73 s idle in
+"Downloading"). The same in-order read now runs incrementally
+(`ProducerCursor`) while the file downloads, and finalize reads only the
+tail. The before/after whole-file identity rule is replaced by a per-range
+argument:
+
+- the cursor reads one object (device, inode, mount) for its lifetime, the
+  object the writer holds;
+- it reads a byte only after the writer acknowledged it — the contiguous
+  run of reserved ranges, every one written and covered by a successful
+  `fdatasync` (or proven by an earlier run);
+- acknowledged ranges are immutable: a writer generation writes each
+  reserved range exactly once, skips identical duplicates and rejects
+  overlaps, so its own later writes (which move mtime) touch other bytes;
+- from the finalize `fdatasync` through the end of the tail read the file
+  keeps the strict identity (size, mtime, ctime), exactly as before, and the
+  folded CRC must equal the combined CRC before publication.
+
+The cursor can only make a correct verdict faster. Any fault, mismatch,
+restart or cancellation discards it and finalize performs the full
+sequential read as before. What the amendment gives up: a foreign write to
+an already-hashed prefix during the download is no longer caught by mtime.
+Single-writer custody of the fenced allocation is the guard, and restore
+commit still verifies a full destination SHA readback. Record the later
 publication locator separately, requiring the same object, mount, length
 and mtime through the writer's own namespace operations. Do not pair an old
 digest with a new identity and call it a fresh `ContentProof`.

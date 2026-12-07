@@ -124,7 +124,9 @@ The same synchronous path can run during idempotent publication recovery.
 **Integrity boundary:** the CRC check detects incorrect/truncated durable
 bytes; removing it merely because writes succeeded would weaken completion.
 The concrete problem is execution placement and potentially reusable evidence,
-not distrust of rename itself.
+not distrust of rename itself. (2026-12-06: placement fixed — the readback now trails the
+download behind acknowledged ranges and finalize reads only the tail; the
+CRC check itself is unchanged. RENAME_PERFORMANCE_PLAN.md §2.1.)
 
 **Validation:** hold the validation worker behind a real test barrier and
 verify unrelated actor requests/timers continue, cancellation retains the
