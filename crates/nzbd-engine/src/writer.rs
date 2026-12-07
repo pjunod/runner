@@ -572,6 +572,14 @@ impl PendingWrites {
 /// hence never rewritten — ranges; the cursor hashes up to it on a blocking
 /// worker, holding no thread while it waits. A faulted cursor yields `None`
 /// and finalize falls back to the full producer read.
+///
+/// The cursor never reads while the writer is between a write and the
+/// identity it takes after it (`io`). On FUSE (glusterfs) every read refreshes
+/// the inode's cached attributes, kernel and client side, and a read racing a
+/// write can install a reply older than that write: the writer's next stat
+/// then shows an mtime earlier than the one it recorded, which its identity
+/// check rightly refuses ("writer identity conflict"). Reads that never
+/// overlap a write or its stat can only return current attributes.
 struct ProducerFeed {
     watermark: tokio::sync::watch::Sender<u64>,
     cancel: tokio_util::sync::CancellationToken,
@@ -586,15 +594,20 @@ impl ProducerFeed {
         writer: Identity,
         naming: bool,
         stop: &tokio_util::sync::CancellationToken,
+        io: &std::sync::Arc<tokio::sync::Mutex<()>>,
     ) -> ProducerFeed {
         use nzbd_state::artifacts::writer_naming::ProducerCursor;
         let (watermark, mut rx) = tokio::sync::watch::channel(0u64);
         let cancel = stop.child_token();
         let stop = cancel.clone();
+        let io = io.clone();
         let task = tokio::spawn(async move {
-            let opened =
-                tokio::task::spawn_blocking(move || ProducerCursor::open(&part, &writer, naming))
-                    .await;
+            let opening = io.clone();
+            let opened = tokio::task::spawn_blocking(move || {
+                let _io = opening.blocking_lock();
+                ProducerCursor::open(&part, &writer, naming)
+            })
+            .await;
             let mut cursor = match opened {
                 Ok(Ok(cursor)) => cursor,
                 Ok(Err(error)) => {
@@ -606,14 +619,23 @@ impl ProducerFeed {
             while rx.changed().await.is_ok() {
                 let target = *rx.borrow_and_update();
                 let stop = stop.clone();
+                let io = io.clone();
                 let advanced = tokio::task::spawn_blocking(move || {
-                    let result = cursor.advance_to(target, &|| {
+                    let checkpoint = || {
                         if stop.is_cancelled() {
                             Err(std::io::ErrorKind::Interrupted.into())
                         } else {
                             Ok(())
                         }
-                    });
+                    };
+                    // One bounded chunk per hold, so a write waits at most
+                    // one chunk's read.
+                    let mut result = Ok(());
+                    while result.is_ok() && cursor.position() < target {
+                        let step = (cursor.position() + CURSOR_CHUNK).min(target);
+                        let _io = io.blocking_lock();
+                        result = cursor.advance_to(step, &checkpoint);
+                    }
                     (cursor, result)
                 })
                 .await;
@@ -648,6 +670,9 @@ impl ProducerFeed {
         let _ = self.close().await;
     }
 }
+
+/// Bytes the producer cursor reads per hold of the writer's I/O lock.
+const CURSOR_CHUNK: u64 = 256 * 1024;
 
 // The task owns one writer actor; keep its bounded plumbing explicit here.
 #[allow(clippy::too_many_arguments)]
@@ -811,6 +836,9 @@ async fn writer_task_inner(
     // producer cursor. A cursor that faulted is not restarted.
     let mut acknowledged = 0u64;
     let mut feed_faulted = false;
+    // Held by the writer from taking a command until its write or sync and
+    // the identity after it are done; the producer cursor reads only between.
+    let io = std::sync::Arc::new(tokio::sync::Mutex::new(()));
     loop {
         // With no pending facts every reserved range is written and synced
         // (or was proven by an earlier run): its contiguous prefix is safe
@@ -827,6 +855,7 @@ async fn writer_task_inner(
                             identity.clone(),
                             scope.collect_naming,
                             &stop,
+                            &io,
                         )
                     });
                     if current.watermark.send(acknowledged).is_err() {
@@ -862,6 +891,7 @@ async fn writer_task_inner(
                 Some(command @ WriteCmd::Segment { .. }) => command,
                 other => {
                     deferred = other;
+                    let _io = io.lock().await;
                     if !pending
                         .flush(
                             &out,
@@ -892,6 +922,7 @@ async fn writer_task_inner(
             tokio::select! { biased; _ = stop.cancelled() => break,
             command = rx.recv() => match command { Some(command)=>command,None=>break } }
         };
+        let mut io_guard = Some(io.lock().await);
         match cmd {
             #[cfg(test)]
             WriteCmd::InjectFailure(stage, code) => {
@@ -1109,6 +1140,9 @@ async fn writer_task_inner(
                         .await;
                     return;
                 }
+                // Finalize joins the cursor, which takes the lock to finish
+                // its current chunk.
+                io_guard.take();
                 let result = finalize(
                     &dir,
                     &part_path,
@@ -1322,8 +1356,8 @@ async fn finalize(
     final_path: &Path,
     out: &mut Option<File>,
     expected: &Option<Identity>,
-    // Left in place on every early error so the writer joins it before it
-    // reports itself stopped; taken only where it is closed or shut down.
+    // Joined before any identity is taken here: its reads would race them
+    // (see `ProducerFeed`).
     feed: &mut Option<ProducerFeed>,
     options: FinalizeOptions,
 ) -> std::io::Result<(
@@ -1332,6 +1366,14 @@ async fn finalize(
 )> {
     let file_size = options.file_size;
     let combined_crc = options.combined_crc;
+    let cursor = match feed.take() {
+        Some(feed) if combined_crc.is_some() => feed.close().await,
+        Some(feed) => {
+            feed.shutdown().await;
+            None
+        }
+        None => None,
+    };
     if out.is_none() {
         match nzbd_state::fileops::writer(part, false) {
             Ok(file) => *out = Some(File::from_std(file)),
@@ -1374,10 +1416,6 @@ async fn finalize(
         return Err(identity_error());
     }
     let naming = if let Some(crc) = combined_crc {
-        let cursor = match feed.take() {
-            Some(feed) => feed.close().await,
-            None => None,
-        };
         match cursor {
             Some(cursor) => {
                 match finish_incremental(cursor, &identity, file_size, crc, &options).await {
@@ -1396,9 +1434,6 @@ async fn finalize(
             None => verify_complete(part, &identity, file_size, crc, &options).await?,
         }
     } else {
-        if let Some(feed) = feed.take() {
-            feed.shutdown().await;
-        }
         None
     };
     let publication = async {
@@ -1734,6 +1769,41 @@ mod tests {
             })
         ));
         assert_eq!(std::fs::read(tmp.path().join("done")).unwrap(), b"data");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn producer_cursor_never_reads_while_the_writer_holds_its_io_lock() {
+        // On glusterfs a read racing a write or the stat after it can install
+        // attributes older than that write, failing the writer's next identity
+        // check. The cursor must read only while the writer's lock is free:
+        // here the bytes change under the held lock, so a cursor that read
+        // during the hold would hash the old bytes and fail the CRC.
+        let tmp = tempfile::tempdir().unwrap();
+        let part = tmp.path().join("file.part");
+        let len = 3 * CURSOR_CHUNK as usize;
+        std::fs::write(&part, vec![1u8; len]).unwrap();
+        let opened = || std::fs::File::open(&part).unwrap();
+        let identity = nzbd_state::fileops::identity(&opened()).unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let io = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let held = io.lock().await;
+        let feed = ProducerFeed::spawn(part.clone(), identity, false, &stop, &io);
+        feed.watermark.send(len as u64).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        {
+            use std::os::unix::fs::FileExt;
+            let file = std::fs::OpenOptions::new().write(true).open(&part).unwrap();
+            file.write_all_at(&data, 0).unwrap();
+            file.sync_all().unwrap();
+        }
+        let sealed = nzbd_state::fileops::identity(&opened()).unwrap();
+        drop(held);
+        let cursor = feed.close().await.expect("cursor settles");
+        assert_eq!(cursor.position(), len as u64);
+        cursor
+            .finish(&sealed, len as u64, crc32fast::hash(&data), &|| Ok(()))
+            .expect("the cursor read only after the writer released the lock");
     }
 
     /// A file whose segments arrive out of order is hashed while it
