@@ -6085,7 +6085,7 @@ mod tests {
     /// (field report 2026-07-25: a header claiming 93 MiB/s over rows that
     /// claimed 56 — and 2026-07-26: a header window disagreeing with the
     /// chips by 2.5× — which is why the header is now literally the sum of
-    /// the per-server EMAs, folded from one time-stamped drain).
+    /// the per-server rates, taken from one window of time-stamped drains).
     /// The build identity the footer shows, as the *running build* sees
     /// it — [`crate::version`] tests the composition, this tests that this
     /// binary actually got one.
@@ -6123,7 +6123,7 @@ mod tests {
 
     #[test]
     fn per_server_rates_are_the_same_bytes_as_the_header_rate() {
-        use nzbd_engine::rate::{fold_wire_ema, SpeedMeter};
+        use nzbd_engine::rate::{SpeedMeter, WireWindow};
         let m = SpeedMeter::new();
         m.add_for(1, 0, 600);
         m.add_for(2, 0, 400);
@@ -6139,14 +6139,12 @@ mod tests {
             m.drain().per_server.is_empty(),
             "draining resets, so the next window starts clean"
         );
-        // The header the snapshot publishes is Σ per-server EMAs — fold the
-        // same drain into both maps and the sums cannot disagree.
-        let mut job_ema = std::collections::HashMap::new();
-        let mut server_ema = std::collections::HashMap::new();
-        fold_wire_ema(&mut job_ema, &d.per_job, 1.0);
-        fold_wire_ema(&mut server_ema, &d.per_server, 1.0);
-        let header: u64 = server_ema.values().map(|e| e.max(0.0) as u64).sum();
-        let rows: u64 = job_ema.values().map(|e| e.max(0.0) as u64).sum();
+        // The header the snapshot publishes is Σ per-server window rates —
+        // the same drains feed both slices, so the sums cannot disagree.
+        let mut window = WireWindow::default();
+        window.push(d);
+        let header: u64 = window.per_server().values().sum();
+        let rows: u64 = window.per_job().values().sum();
         assert_eq!(header, rows, "tile and rows are one measurement");
     }
 

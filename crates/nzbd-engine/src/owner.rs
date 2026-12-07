@@ -938,25 +938,52 @@ pub enum MoveOp {
 
 /// Sliding per-job rate from downloaded-byte deltas between snapshots.
 struct JobRateMeter {
-    last_bytes: u64,
-    last_at: std::time::Instant,
-    ema_bps: f64,
+    /// (when, cumulative downloaded bytes) samples, oldest first, spanning
+    /// at least [`crate::rate::WIRE_WINDOW_SECS`] once warmed up.
+    samples: std::collections::VecDeque<(std::time::Instant, u64)>,
 }
 
 impl JobRateMeter {
-    /// EMA over ~5s; ignores sub-250ms deltas (snapshot bursts).
+    fn new(bytes_now: u64) -> JobRateMeter {
+        JobRateMeter {
+            samples: std::collections::VecDeque::from([(std::time::Instant::now(), bytes_now)]),
+        }
+    }
+
+    /// Forget history (a pause/resume must not report the gap as a rate).
+    fn reset(&mut self, bytes_now: u64) {
+        self.samples.clear();
+        self.samples
+            .push_back((std::time::Instant::now(), bytes_now));
+    }
+
+    /// Bytes gained over the last ~[`crate::rate::WIRE_WINDOW_SECS`] ÷ the
+    /// time they took — the same sliding-window rule as the wire rates, so
+    /// a job whose bytes stopped reads 0 a window later instead of
+    /// decaying geometrically. Sub-250 ms samples are coalesced (snapshot
+    /// bursts).
     fn update(&mut self, bytes_now: u64) -> u64 {
         let now = std::time::Instant::now();
-        let dt = now.duration_since(self.last_at).as_secs_f64();
-        if dt >= 0.25 {
-            let delta = bytes_now.saturating_sub(self.last_bytes) as f64;
-            let inst = delta / dt;
-            let alpha = (dt / 5.0).min(1.0);
-            self.ema_bps += alpha * (inst - self.ema_bps);
-            self.last_bytes = bytes_now;
-            self.last_at = now;
+        let window = std::time::Duration::from_secs_f64(crate::rate::WIRE_WINDOW_SECS);
+        if self
+            .samples
+            .back()
+            .is_none_or(|(at, _)| now.duration_since(*at).as_secs_f64() >= 0.25)
+        {
+            self.samples.push_back((now, bytes_now));
         }
-        self.ema_bps.max(0.0) as u64
+        // Keep exactly one sample at or beyond the window edge.
+        while self.samples.len() > 2 && now.duration_since(self.samples[1].0) >= window {
+            self.samples.pop_front();
+        }
+        let (Some((t0, b0)), Some((t1, b1))) = (self.samples.front(), self.samples.back()) else {
+            return 0;
+        };
+        let dt = t1.duration_since(*t0).as_secs_f64();
+        if dt < 0.25 {
+            return 0;
+        }
+        (b1.saturating_sub(*b0) as f64 / dt) as u64
     }
 }
 
@@ -1254,16 +1281,19 @@ pub(crate) struct Owner {
     import_preparations: HashMap<JobId, u32>,
     foreign_journal_holds: HashSet<JobId>,
     repair_progress: HashMap<JobId, (String, Option<crate::RepairProgress>)>,
-    /// Per-job download-rate EMA, fed from downloaded-byte deltas at
-    /// snapshot time (job id → meter).
+    /// Per-job completed-bytes rate (delegated jobs), fed from
+    /// downloaded-byte deltas at snapshot time (job id → meter).
     job_rates: HashMap<u32, JobRateMeter>,
-    /// Wire-byte EMA per job (B/s), folded from the meter's time-stamped
-    /// drains — the same measurement as the header rate.
-    job_wire_ema: HashMap<u32, f64>,
-    /// The same, per server. Same counters, same drains, same alpha — and
-    /// the header rate IS the sum of these, so the chips sum to the tile
-    /// exactly instead of to a second, differently-derived figure.
-    server_wire_ema: HashMap<u32, f64>,
+    /// The meter's recent time-stamped drains: every displayed wire rate
+    /// is read from this one window.
+    wire_window: crate::rate::WireWindow,
+    /// Wire rate per job (B/s) over [`Owner::wire_window`] — the same
+    /// measurement as the header rate. Absent means no bytes in the window.
+    job_wire_rate: HashMap<u32, u64>,
+    /// The same, per server. Same drains, same window — and the header
+    /// rate IS the sum of these, so the chips sum to the tile exactly
+    /// instead of to a second, differently-derived figure.
+    server_wire_rate: HashMap<u32, u64>,
     /// Article retries per job (any failed attempt that goes back on the
     /// ladder). Surfaced in the snapshot: this is the gap between wire
     /// throughput and completed bytes, and it must be visible.
@@ -1837,8 +1867,9 @@ impl Owner {
             foreign_journal_holds: HashSet::new(),
             repair_progress: HashMap::new(),
             job_rates: HashMap::new(),
-            job_wire_ema: HashMap::new(),
-            server_wire_ema: HashMap::new(),
+            wire_window: crate::rate::WireWindow::default(),
+            job_wire_rate: HashMap::new(),
+            server_wire_rate: HashMap::new(),
             retry_counts: HashMap::new(),
             backend,
             pending_backend_commands: VecDeque::new(),
@@ -10179,23 +10210,18 @@ impl Owner {
         }
 
         // ONE wire measurement. The drain is stamped with the wall time it
-        // covers, per-job and per-server EMAs fold the same bytes at the
-        // same alpha, and the header rate is the SUM of the per-server
-        // EMAs — so the tile, the chips and the rows can only disagree by
-        // integer rounding, at any tick cadence (field report 2026-07-26:
-        // 24.8 MiB/s header vs 9.9 rows was the old ring-vs-EMA split,
-        // inflated by fsync-delayed ticks counting >1 s of bytes as 1 s).
-        let drained = self.meter.drain();
-        crate::rate::fold_wire_ema(&mut self.job_wire_ema, &drained.per_job, drained.secs);
-        crate::rate::fold_wire_ema(&mut self.server_wire_ema, &drained.per_server, drained.secs);
-        // Ghost entries (removed servers) decay; drop them below display
-        // resolution so they cannot linger in the snapshot forever.
-        self.server_wire_ema.retain(|_, v| *v > 0.4);
-        let rate: u64 = self
-            .server_wire_ema
-            .values()
-            .map(|e| e.max(0.0) as u64)
-            .sum();
+        // covers, per-job and per-server rates are read from the same short
+        // window of drains, and the header rate is the SUM of the
+        // per-server rates — so the tile, the chips and the rows can only
+        // disagree by integer rounding, at any tick cadence (field report
+        // 2026-07-26: 24.8 MiB/s header vs 9.9 rows was the old ring-vs-EMA
+        // split, inflated by fsync-delayed ticks counting >1 s of bytes as
+        // 1 s). A window rather than an EMA so a finished download reads 0
+        // within seconds instead of decaying for a minute (2026-12-06).
+        self.wire_window.push(self.meter.drain());
+        self.job_wire_rate = self.wire_window.per_job();
+        self.server_wire_rate = self.wire_window.per_server();
+        let rate: u64 = self.server_wire_rate.values().sum();
         self.rebalance_download_budget(rate);
 
         let now = Instant::now();
@@ -10912,11 +10938,7 @@ impl Owner {
                         .any(|(key, _)| key == nzbd_types::PP_DONE_PARAM)
             })
         });
-        let rate = self
-            .server_wire_ema
-            .values()
-            .map(|e| e.max(0.0) as u64)
-            .sum();
+        let rate = self.server_wire_rate.values().sum();
         self.publish_snapshot(rate);
     }
 
@@ -11175,31 +11197,28 @@ impl Owner {
                 let meter = self
                     .job_rates
                     .entry(summary.id.0)
-                    .or_insert_with(|| JobRateMeter {
-                        last_bytes: summary.downloaded_bytes,
-                        last_at: std::time::Instant::now(),
-                        ema_bps: 0.0,
-                    });
+                    .or_insert_with(|| JobRateMeter::new(summary.downloaded_bytes));
                 summary.rate_bps = if summary.kind == JobKind::Torrent {
                     self.torrent_progress
                         .get(&summary.id)
                         .map_or(0, |progress| progress.download_bps)
                 } else if summary.status == JobStatus::Downloading {
-                    // Local jobs: wire-fed EMA — the SAME bytes the header
-                    // meter counts, attributed per job, so the row rate and
-                    // the header rate can never structurally disagree
-                    // (completed-article deltas lag the wire by whatever is
-                    // being retried, which read as a stale, slower row).
+                    // Local jobs: wire-fed window rate — the SAME bytes the
+                    // header meter counts, attributed per job, so the row
+                    // rate and the header rate can never structurally
+                    // disagree (completed-article deltas lag the wire by
+                    // whatever is being retried, which read as a stale,
+                    // slower row). No bytes in the window is a rate of 0.
                     // Delegated jobs have no local wire; their heartbeat
                     // byte deltas keep using the completed-bytes meter.
-                    match self.job_wire_ema.get(&summary.id.0) {
-                        Some(ema) if summary.assigned_node.is_none() => ema.max(0.0) as u64,
-                        _ => meter.update(summary.downloaded_bytes),
+                    if summary.assigned_node.is_none() {
+                        self.job_wire_rate.get(&summary.id.0).copied().unwrap_or(0)
+                    } else {
+                        meter.update(summary.downloaded_bytes)
                     }
                 } else {
                     // Reset the baseline so a resume doesn't spike.
-                    meter.last_bytes = summary.downloaded_bytes;
-                    meter.ema_bps = 0.0;
+                    meter.reset(summary.downloaded_bytes);
                     0
                 };
                 summary.retried_articles =
@@ -11207,7 +11226,6 @@ impl Owner {
             }
             let live: HashSet<u32> = jobs.iter().map(|s| s.id.0).collect();
             self.job_rates.retain(|id, _| live.contains(id));
-            self.job_wire_ema.retain(|id, _| live.contains(id));
             self.retry_counts.retain(|id, _| live.contains(id));
             jobs
         };
@@ -11331,7 +11349,7 @@ impl Owner {
                 let mut ids: std::collections::BTreeSet<u32> =
                     self.servers.iter().map(|s| s.id.0).collect();
                 ids.extend(self.volumes.doc().servers.keys().copied());
-                ids.extend(self.server_wire_ema.keys().copied());
+                ids.extend(self.server_wire_rate.keys().copied());
                 if jobs.iter().any(|job| job.kind == JobKind::Torrent) {
                     ids.insert(crate::volumes::TORRENT_SOURCE_ID.0);
                 }
@@ -11352,10 +11370,7 @@ impl Owner {
                             rate_bps: if id == crate::volumes::TORRENT_SOURCE_ID.0 {
                                 torrent_rate
                             } else {
-                                self.server_wire_ema
-                                    .get(&id)
-                                    .map(|e| e.max(0.0) as u64)
-                                    .unwrap_or(0)
+                                self.server_wire_rate.get(&id).copied().unwrap_or(0)
                             },
                         }
                     })

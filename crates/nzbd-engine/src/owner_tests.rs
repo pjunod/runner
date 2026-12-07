@@ -1970,7 +1970,7 @@ async fn torrent_snapshot_reports_payload_progress_and_live_rates() {
             ..Default::default()
         },
     );
-    owner.server_wire_ema.insert(1, 256.0);
+    owner.server_wire_rate.insert(1, 256);
     owner.publish_now();
     owner.publish_now(); // Structural publications must not add the torrent rate twice.
     let snapshot = owner.shared.load();
