@@ -296,7 +296,9 @@ remain effective. Current writer proofs bind installation, allocation and file
 generation, descriptor identity, and exact immutable ranges. A writer
 acknowledges a range only after its write, `sync_data` and `fstat` succeed,
 so a proven range is never re-read on any filesystem, GlusterFS FUSE and NFS
-included. Missing data, mismatches, identity conflicts and unavailable storage
+included. The writer's completion CRC (and the PAR naming digests) are read
+incrementally behind that acknowledged prefix while the file downloads, so
+finalize reads only the tail; see RENAME_PERFORMANCE_PLAN.md §2.1. Missing data, mismatches, identity conflicts and unavailable storage
 remain distinct outcomes; unavailable I/O never erases Done evidence.
 
 The queue owner captures immutable documents and sends persistence requests to
