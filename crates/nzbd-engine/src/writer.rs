@@ -579,10 +579,17 @@ struct ProducerFeed {
 }
 
 impl ProducerFeed {
-    fn spawn(part: PathBuf, writer: Identity, naming: bool) -> ProducerFeed {
+    /// `stop` is the writer's own token: cancelling the writer interrupts
+    /// the cursor mid-read, so a pause or removal never waits on a backlog.
+    fn spawn(
+        part: PathBuf,
+        writer: Identity,
+        naming: bool,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> ProducerFeed {
         use nzbd_state::artifacts::writer_naming::ProducerCursor;
         let (watermark, mut rx) = tokio::sync::watch::channel(0u64);
-        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel = stop.child_token();
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
             let opened =
@@ -819,6 +826,7 @@ async fn writer_task_inner(
                             part_path.clone(),
                             identity.clone(),
                             scope.collect_naming,
+                            &stop,
                         )
                     });
                     if current.watermark.send(acknowledged).is_err() {
@@ -1107,7 +1115,7 @@ async fn writer_task_inner(
                     &final_path,
                     &mut out,
                     &expected,
-                    feed.take(),
+                    feed,
                     FinalizeOptions {
                         file_size,
                         combined_crc,
@@ -1314,7 +1322,9 @@ async fn finalize(
     final_path: &Path,
     out: &mut Option<File>,
     expected: &Option<Identity>,
-    feed: Option<ProducerFeed>,
+    // Left in place on every early error so the writer joins it before it
+    // reports itself stopped; taken only where it is closed or shut down.
+    feed: &mut Option<ProducerFeed>,
     options: FinalizeOptions,
 ) -> std::io::Result<(
     Identity,
@@ -1364,7 +1374,7 @@ async fn finalize(
         return Err(identity_error());
     }
     let naming = if let Some(crc) = combined_crc {
-        let cursor = match feed {
+        let cursor = match feed.take() {
             Some(feed) => feed.close().await,
             None => None,
         };
@@ -1386,7 +1396,7 @@ async fn finalize(
             None => verify_complete(part, &identity, file_size, crc, &options).await?,
         }
     } else {
-        if let Some(feed) = feed {
+        if let Some(feed) = feed.take() {
             feed.shutdown().await;
         }
         None
