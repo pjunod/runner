@@ -10,6 +10,17 @@ type UnlinkHook = Box<dyn FnOnce(&File, &Path)>;
 thread_local! {
     pub(crate) static BEFORE_UNLINK: std::cell::RefCell<Option<UnlinkHook>> = const { std::cell::RefCell::new(None) };
     pub(crate) static RENAME_FAILURE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    pub(crate) static CREATE_DIR_FAILURE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Create one transform-owned directory (a workspace scratch or one of its
+/// attempts). Tests inject the errno a full volume returns here.
+pub(crate) fn create_owned_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(code) = CREATE_DIR_FAILURE.with(|failure| failure.take()) {
+        return Err(std::io::Error::from_raw_os_error(code));
+    }
+    fs::create_dir(path)
 }
 
 /// Plan M3 (a) / IMPL §7.6 test support: per-inventory counts of the payload
