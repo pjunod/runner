@@ -153,7 +153,7 @@ pub(crate) fn rename_owned(
     if let Some((inventory, job)) = custody {
         inventory
             .restore_file(job, from, &to)
-            .map_err(|e| PostError::Subprocess(e.to_string()))?;
+            .map_err(|e| PostError::artifact_at("restore", &to, e, |e| e.to_string()))?;
         Ok(Some((from.to_path_buf(), to)))
     } else {
         safe_rename(from, to)
@@ -347,11 +347,9 @@ pub fn par_rename_owned_with_candidates(
                     )
                 }
                 .map_err(|e| {
-                    PostError::Subprocess(format!(
-                        "par rename {} to {}: {e}",
-                        p.display(),
-                        target.display()
-                    ))
+                    PostError::artifact_at("par rename to", &target, e, |e| {
+                        format!("par rename {} to {}: {e}", p.display(), target.display())
+                    })
                 })?;
                 metrics.readback_bytes += result.readback_bytes;
                 metrics.readback_ms += result.readback_ms;
