@@ -65,6 +65,13 @@ argument:
 - acknowledged ranges are immutable: a writer generation writes each
   reserved range exactly once, skips identical duplicates and rejects
   overlaps, so its own later writes (which move mtime) touch other bytes;
+- the cursor's reads never overlap the writer's write → `fdatasync` →
+  `fstat` window: both hold one per-file lock, the writer for each command
+  and the cursor for each 256 KiB chunk (and for its one object check per
+  watermark), and finalize stops the cursor before its identity checks. On
+  GlusterFS FUSE a read that races a write refreshes the cached attributes
+  with an older mtime/ctime, so the writer's next between-write identity
+  check fails as a conflict (#377 failed every download this way; #378);
 - from the finalize `fdatasync` through the end of the tail read the file
   keeps the strict identity (size, mtime, ctime), exactly as before, and the
   folded CRC must equal the combined CRC before publication.
