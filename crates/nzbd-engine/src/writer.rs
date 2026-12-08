@@ -629,12 +629,17 @@ impl ProducerFeed {
                         }
                     };
                     // One bounded chunk per hold, so a write waits at most
-                    // one chunk's read.
+                    // one chunk's read; the object check (a stat plus a
+                    // mountinfo lookup) runs once per watermark, not per chunk.
                     let mut result = Ok(());
                     while result.is_ok() && cursor.position() < target {
                         let step = (cursor.position() + CURSOR_CHUNK).min(target);
                         let _io = io.blocking_lock();
-                        result = cursor.advance_to(step, &checkpoint);
+                        result = cursor.read_to(step, &checkpoint);
+                    }
+                    if result.is_ok() {
+                        let _io = io.blocking_lock();
+                        result = cursor.check_object();
                     }
                     (cursor, result)
                 })

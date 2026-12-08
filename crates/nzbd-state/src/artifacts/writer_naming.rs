@@ -281,8 +281,19 @@ impl ProducerCursor {
         if end <= self.read {
             return Ok(());
         }
+        self.read_to(end, checkpoint)?;
+        self.check_object()
+    }
+
+    /// Hash up to `end` without re-checking the file's object identity.
+    /// A caller that reads in several steps calls [`Self::check_object`]
+    /// once after the last one, as [`Self::advance_to`] does.
+    pub fn read_to(&mut self, end: u64, checkpoint: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
+        if end <= self.read {
+            return Ok(());
+        }
         self.file.seek(io::SeekFrom::Start(self.read))?;
-        let mut buffer = vec![0u8; 1 << 20];
+        let mut buffer = vec![0u8; (end - self.read).min(1 << 20) as usize];
         while self.read < end {
             checkpoint()?;
             let want = (end - self.read).min(buffer.len() as u64) as usize;
@@ -304,6 +315,11 @@ impl ProducerCursor {
             }
             self.read += n as u64;
         }
+        Ok(())
+    }
+
+    /// Fail unless the open file is still the object the cursor opened.
+    pub fn check_object(&self) -> io::Result<()> {
         let now = fs::identity_for_file(&self.file).map_err(io::Error::other)?;
         if !now.same_object(&self.object) {
             return Err(io::Error::new(
