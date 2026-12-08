@@ -58,8 +58,8 @@ fn scan_checked(
     if slice == 0 {
         return Err(PostError::Subprocess("PAR slice size is zero".into()));
     }
-    let mut input =
-        nzbd_state::fileops::open(path).map_err(|e| PostError::Subprocess(e.to_string()))?;
+    let mut input = nzbd_state::fileops::open(path)
+        .map_err(|e| PostError::artifact_at("open", path, e, |e| e.to_string()))?;
     let metadata = input.metadata().at("stat", path)?;
     let before = FileStamp::of(&metadata);
     let device = nzbd_state::io_meter::device_of_metadata(&metadata);

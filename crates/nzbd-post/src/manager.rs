@@ -9977,6 +9977,38 @@ mod decision_tests {
         );
     }
 
+    #[test]
+    fn inventory_io_errors_name_their_path_for_the_out_of_space_hold() {
+        // A restore that ran out of space reported only "filesystem: No space
+        // left on device", so the banner said "unknown volume".
+        let path = std::path::Path::new("/processing/job-9/a.part01.rar");
+        let full = PostError::artifact_at(
+            "restore",
+            path,
+            nzbd_state::artifacts::Error::Io(std::io::Error::from_raw_os_error(libc::ENOSPC)),
+            |e| e.to_string(),
+        );
+        assert_eq!(full.path(), Some(path));
+        assert!(nzbd_engine::out_of_space(
+            storage_hold_cause(&full).as_ref()
+        ));
+        assert_eq!(
+            pp_verdict(&full, Some(PostStage::RarRename)),
+            PpVerdict::Hold(HoldCause::Capacity)
+        );
+        assert!(
+            full.to_string().contains("/processing/job-9/a.part01.rar"),
+            "{full}"
+        );
+        let other = PostError::artifact_at(
+            "restore",
+            path,
+            nzbd_state::artifacts::Error::Busy("x"),
+            |e| format!("ctx: {e}"),
+        );
+        assert!(matches!(&other, PostError::Subprocess(m) if m == "ctx: operation deferred: x"));
+    }
+
     /// A refused capacity forecast and a real ENOSPC both hold the job on
     /// capacity and both reach the out-of-space report with the path they
     /// were for; the forecast says so instead of impersonating the kernel.

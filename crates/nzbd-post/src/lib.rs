@@ -82,6 +82,26 @@ pub enum PostError {
 }
 
 impl PostError {
+    /// An artifact-inventory call on `path` failed. An I/O error becomes
+    /// [`PostError::Fs`], so its errno still decides the verdict and the
+    /// out-of-space hold can name the volume; anything else keeps the
+    /// `subprocess failed` form `message` gives it.
+    pub(crate) fn artifact_at(
+        op: &'static str,
+        path: &std::path::Path,
+        error: nzbd_state::artifacts::Error,
+        message: impl FnOnce(&nzbd_state::artifacts::Error) -> String,
+    ) -> PostError {
+        match error {
+            nzbd_state::artifacts::Error::Io(source) => PostError::Fs {
+                op,
+                path: path.to_path_buf(),
+                source,
+            },
+            other => PostError::Subprocess(message(&other)),
+        }
+    }
+
     /// The file or directory a filesystem failure was applied to, when the
     /// error records one.
     pub fn path(&self) -> Option<&std::path::Path> {
