@@ -261,6 +261,16 @@ impl Inventory {
                 "SELECT EXISTS(SELECT 1 FROM operations WHERE artifact=?1 AND state IN ('queued','running','retry','succeeded') AND json_extract(data,'$.kind') IN ('delete','retire_workspace'))",
                 [&scratch.id], |row| row.get(0),
             )?;
+            if scratch.state == "allocating" && op.state == "running" {
+                // The journal committed but its scratch directory never did
+                // (ENOSPC on the mkdir, its fsync or the identity commit).
+                // There is nothing to resume: reopening it would verify a
+                // directory that does not exist and fail the job. Close it
+                // and allocate afresh, as startup reconciliation does.
+                self.settle_unallocated_workspace(&op, &scratch)?;
+                drop(lease);
+                return self.workspace(job, kind, token);
+            }
             if scratch.terminal()
                 || matches!(scratch.state.as_str(), "deleting" | "delete_failed")
                 || pending
@@ -288,6 +298,15 @@ impl Inventory {
                     lease.extend_locked(&scratch, &coordinator)?;
                 }
                 self.verify(&scratch)?;
+                let (mut op, mut workspace) = (op, workspace);
+                if workspace
+                    .attempts
+                    .last()
+                    .is_some_and(|attempt| attempt.identity.is_none())
+                {
+                    let captures = self.runtime_workspace_captures(&workspace)?;
+                    self.settle_unallocated_attempt(&mut op, &mut workspace, &captures)?;
+                }
                 self.verify_workspace_attempts(&workspace)?;
                 let _coordinator = self.mutation_guard()?;
                 self.check_payload_capture(&source_before)?;
@@ -363,28 +382,98 @@ impl Inventory {
         }
         let pending_scratch = workspace.scratch.clone();
         let pending_operation = op.clone();
-        // A crash before identity commit leaves an unowned allocation for review.
-        std::fs::create_dir(&path)?;
-        fs::sync_directory(&workspace_dir)?;
-        let scratch_dir = fs::open_dir(&path)?;
-        workspace.scratch.identity = Some(fs::identity_for_file(&scratch_dir)?);
-        workspace.scratch.state = "active".into();
-        self.sidecar(&workspace.scratch)?;
-        op.request = serde_json::to_string(&workspace)?;
+        // A crash before identity commit leaves an allocation that startup
+        // classifies; a failure this process sees is settled right here.
+        let allocated = (|| -> Result<()> {
+            fs::create_owned_dir(&path)?;
+            fs::sync_directory(&workspace_dir)?;
+            let scratch_dir = fs::open_dir(&path)?;
+            workspace.scratch.identity = Some(fs::identity_for_file(&scratch_dir)?);
+            workspace.scratch.state = "active".into();
+            self.sidecar(&workspace.scratch)?;
+            op.request = serde_json::to_string(&workspace)?;
+            let _coordinator = self.mutation_guard()?;
+            self.check_payload_capture(&source)?;
+            self.check_payload_capture(&pending_scratch)?;
+            if self.operation(&op.id)?.request != pending_operation.request {
+                return Err(Error::Conflict(
+                    "transform allocation journal changed".into(),
+                ));
+            }
+            let mut db = self.db.lock().unwrap();
+            let tx = db.transaction()?;
+            save_artifact(&tx, &workspace.scratch)?;
+            save_operation(&tx, &op)?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if let Err(error) = allocated {
+            if let Err(settle) =
+                self.settle_unallocated_workspace(&pending_operation, &pending_scratch)
+            {
+                tracing::warn!(operation = %pending_operation.id, error = %settle,
+                    "interrupted transform allocation stays journaled; the next attempt settles it");
+            }
+            return Err(error);
+        }
+        Ok(workspace)
+    }
+
+    /// Close a transform journal whose scratch never finished allocating:
+    /// the journal is cancelled, an empty scratch directory (if the mkdir
+    /// got that far) is removed, the scratch row ends, and the source leaves
+    /// `transitioning` when nothing else of it is unresolved. Never deletes
+    /// bytes: a scratch directory with entries refuses the settlement.
+    fn settle_unallocated_workspace(&self, op: &Operation, scratch: &Artifact) -> Result<()> {
+        let existed = match std::fs::remove_dir(&scratch.path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        if existed {
+            fs::sync_directory(&fs::open_dir(&scratch.root)?)?;
+        }
         let _coordinator = self.mutation_guard()?;
-        self.check_payload_capture(&source)?;
-        self.check_payload_capture(&pending_scratch)?;
-        if self.operation(&op.id)?.request != pending_operation.request {
+        let current = self.operation(&op.id)?;
+        let mut row = self.get(&scratch.id)?;
+        if current.request != op.request
+            || current.state != "running"
+            || row.state != "allocating"
+            || row.generation != scratch.generation
+        {
             return Err(Error::Conflict(
-                "transform allocation journal changed".into(),
+                "interrupted transform allocation changed while settling".into(),
             ));
         }
+        let workspace: Workspace = serde_json::from_str(&current.request)?;
+        let mut cancelled = current;
+        cancelled.state = "cancelled".into();
+        cancelled.error = Some(
+            "abandoned: workspace allocation was interrupted before its directory was committed; post-processing re-runs the transform"
+                .into(),
+        );
+        row.state = if existed { "deleted" } else { "source_gone" }.into();
+        row.hold = None;
+        row.files.clear();
+        row.revision += 1;
+        row.updated_at = now();
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
-        save_artifact(&tx, &workspace.scratch)?;
-        save_operation(&tx, &op)?;
+        save_operation(&tx, &cancelled)?;
+        save_artifact(&tx, &row)?;
+        event(
+            &tx,
+            &row.id,
+            &row.state,
+            "transform workspace allocation interrupted; journal cancelled",
+        )?;
+        release_quiescent_source(
+            &tx,
+            &workspace.source,
+            "interrupted transform allocation cancelled; source is quiescent",
+        )?;
         tx.commit()?;
-        Ok(workspace)
+        Ok(())
     }
 
     /// Bind the exact source-relative archive name to this transform journal.
@@ -530,6 +619,16 @@ impl Inventory {
             .reserve_processing_mutation(&captures)?
             .ok_or_else(|| Error::Conflict("workspace attempt remains in use".into()))?;
         let mut previous = op.clone();
+        if current
+            .attempts
+            .last()
+            .is_some_and(|attempt| attempt.identity.is_none())
+        {
+            // An earlier call journaled this attempt but failed before its
+            // directory's identity committed, and could not settle it then.
+            self.settle_unallocated_attempt(&mut op, &mut current, &captures)?;
+            previous = op.clone();
+        }
         self.verify_workspace_attempts(&current)?;
         if !matches!(op.kind.as_str(), "extract" | "par_repair")
             || !(op.state == "running"
@@ -548,15 +647,59 @@ impl Inventory {
         self.save_transform_progress(&op, &previous, &captures)?;
         previous = op.clone();
         let path = current.scratch.path.join(&directory);
-        std::fs::create_dir(&path)?;
-        fs::sync_directory(&self.verify(&current.scratch)?)?;
-        current.attempts.last_mut().unwrap().identity =
-            Some(fs::identity_for_file(&fs::open_dir(&path)?)?);
-        op.request = serde_json::to_string(&current)?;
-        op.attempts = current.attempts.len() as u32;
-        self.save_transform_progress(&op, &previous, &captures)?;
+        let allocated = (|| -> Result<()> {
+            fs::create_owned_dir(&path)?;
+            fs::sync_directory(&self.verify(&current.scratch)?)?;
+            current.attempts.last_mut().unwrap().identity =
+                Some(fs::identity_for_file(&fs::open_dir(&path)?)?);
+            op.request = serde_json::to_string(&current)?;
+            op.attempts = current.attempts.len() as u32;
+            self.save_transform_progress(&op, &previous, &captures)
+        })();
+        if let Err(error) = allocated {
+            // Roll the attempt back out of the journal so the retry after
+            // space frees starts a clean attempt instead of meeting an
+            // unidentified one that only review could clear.
+            let mut rollback = previous.clone();
+            let mut journaled: Workspace = serde_json::from_str(&rollback.request)?;
+            if let Err(settle) =
+                self.settle_unallocated_attempt(&mut rollback, &mut journaled, &captures)
+            {
+                tracing::warn!(operation = %rollback.id, error = %settle,
+                    "interrupted transform attempt stays journaled; the next attempt settles it");
+            }
+            return Err(error);
+        }
         *workspace = current;
         Ok(path)
+    }
+
+    /// Drop a trailing attempt whose directory identity never committed: its
+    /// directory is absent or was created empty (nothing ran in it). An
+    /// attempt directory with entries is never removed; it stays for review.
+    fn settle_unallocated_attempt(
+        &self,
+        op: &mut Operation,
+        workspace: &mut Workspace,
+        captures: &[Artifact],
+    ) -> Result<()> {
+        let Some(attempt) = workspace.attempts.last() else {
+            return Ok(());
+        };
+        if attempt.identity.is_some() {
+            return Ok(());
+        }
+        let path = workspace.scratch.path.join(&attempt.directory);
+        match std::fs::remove_dir(&path) {
+            Ok(()) => fs::sync_directory(&self.verify(&workspace.scratch)?)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let previous = op.clone();
+        workspace.attempts.pop();
+        op.request = serde_json::to_string(&*workspace)?;
+        op.attempts = workspace.attempts.len() as u32;
+        self.save_transform_progress(op, &previous, captures)
     }
 
     /// Revalidate the captured source generation and root before transform work.
@@ -1472,6 +1615,42 @@ impl Inventory {
     }
 }
 
+/// Return a `transitioning` source to `active` once no transform,
+/// relocation or intent of its generation is unresolved.
+fn release_quiescent_source(db: &Connection, source: &Artifact, detail: &str) -> Result<()> {
+    let unresolved: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operations WHERE artifact=?1 AND state NOT IN ('succeeded','cancelled','failed','transferred') AND json_extract(data,'$.kind') IN ('par_restore','par_repair','extract','relocate'))",
+        [&source.id],
+        |row| row.get(0),
+    )?;
+    let open_intent: bool = db.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM relocation_intents WHERE artifact=?1 AND state IN {})",
+            super::intents::OPEN_STATES
+        ),
+        [&source.id],
+        |row| row.get(0),
+    )?;
+    let raw: String = db.query_row(
+        "SELECT data FROM artifacts WHERE id=?1",
+        [&source.id],
+        |row| row.get(0),
+    )?;
+    let mut current: Artifact = serde_json::from_str(&raw)?;
+    if current.state == "transitioning"
+        && current.generation == source.generation
+        && !unresolved
+        && !open_intent
+    {
+        current.state = "active".into();
+        current.revision += 1;
+        current.updated_at = now();
+        save_artifact(db, &current)?;
+        event(db, &current.id, "transform_ended", detail)?;
+    }
+    Ok(())
+}
+
 enum RestoreContent<'a> {
     Source(Option<&'a crate::fileops::ContentProof>),
     Expected(&'a writer_naming::NamingEvidence),
@@ -1649,6 +1828,11 @@ impl Inventory {
             match self.operation(&op.id) {
                 Err(Error::NotFound) => (),
                 Ok(previous) if previous.request == op.request && previous.state == "running" => (),
+                // A cancelled restore moved nothing it vouches for (stopped
+                // before its rename, or abandoned unreplayable); custody
+                // evidence reads only succeeded journals. The re-run its
+                // abandonment promises takes the same deterministic key.
+                Ok(previous) if previous.state == "cancelled" => (),
                 Ok(_) => {
                     return Err(Error::Conflict(
                         "restore journal already belongs to another transition".into(),
@@ -1660,51 +1844,125 @@ impl Inventory {
         }
         metrics.journal_ms += journal_started.elapsed().as_millis() as u64;
         let previous = op.clone();
-        check()?;
-        let namespace_started = Instant::now();
-        if let Some(parent) = new.parent() {
-            crate::fileops::parents(&source.path, parent)?;
+        let captured = source.clone();
+        let outcome = (|| -> Result<()> {
+            check()?;
+            let namespace_started = Instant::now();
+            if let Some(parent) = new.parent() {
+                crate::fileops::parents(&source.path, parent)?;
+            }
+            fs::rename_exclusive(from, to)?;
+            let observed = fs::open_relative(&root, &new.to_string_lossy())?;
+            let observed_identity = fs::identity_for_file(&observed)?;
+            metrics.namespace_ms = namespace_started.elapsed().as_millis() as u64;
+            let readback_started = Instant::now();
+            let (observed_digest, bytes) =
+                digest_open_observed(&mut observed.try_clone()?, &check, scanned)?;
+            metrics.readback_ms = readback_started.elapsed().as_millis() as u64;
+            metrics.readback_bytes = bytes;
+            if !rename_transition_matches(&identity, &observed_identity)
+                || observed_digest != digest
+                || fs::identity_for_file(&observed)? != observed_identity
+                || crate::fileops::identity(&crate::fileops::open(to)?)? != observed_identity
+            {
+                return Err(Error::Conflict("restore identity changed".into()));
+            }
+            check()?;
+            let manifest_started = Instant::now();
+            source.files = fs::manifest(&root, 100_000)?;
+            metrics.manifest_ms = manifest_started.elapsed().as_millis() as u64;
+            source.revision += 1;
+            op.state = "succeeded".into();
+            check()?;
+            let journal_started = Instant::now();
+            let _coordinator = self.mutation_guard()?;
+            self.check_payload_capture(&original)?;
+            let current = self.operation(&previous.id)?;
+            if current.request != previous.request || current.state != previous.state {
+                return Err(Error::Conflict(
+                    "restore journal changed during rename".into(),
+                ));
+            }
+            let mut db = self.db.lock().unwrap();
+            let tx = db.transaction()?;
+            save_artifact(&tx, &source)?;
+            save_operation(&tx, &op)?;
+            check()?;
+            tx.commit()?;
+            metrics.journal_ms += journal_started.elapsed().as_millis() as u64;
+            Ok(())
+        })();
+        if let Err(error) = outcome {
+            // A cancelled or revoked attempt stops promptly and leaves its
+            // `running` journal to the startup replay. A failure (ENOSPC
+            // above all) is different: the attempt goes on to a hold and a
+            // retry in this process, and the journal may describe a rename
+            // that already happened. Left alone it stays unresolved and the
+            // manifest names a path that no longer exists, so it is settled
+            // before the error reaches the attempt.
+            let interrupted =
+                matches!(&error, Error::Io(io) if io.kind() == std::io::ErrorKind::Interrupted);
+            if !interrupted {
+                self.settle_failed_restore(&previous, &captured, from, to, &identity);
+            }
+            return Err(error);
         }
-        fs::rename_exclusive(from, to)?;
-        let observed = fs::open_relative(&root, &new.to_string_lossy())?;
-        let observed_identity = fs::identity_for_file(&observed)?;
-        metrics.namespace_ms = namespace_started.elapsed().as_millis() as u64;
-        let readback_started = Instant::now();
-        let (observed_digest, bytes) =
-            digest_open_observed(&mut observed.try_clone()?, &check, scanned)?;
-        metrics.readback_ms = readback_started.elapsed().as_millis() as u64;
-        metrics.readback_bytes = bytes;
-        if !rename_transition_matches(&identity, &observed_identity)
-            || observed_digest != digest
-            || fs::identity_for_file(&observed)? != observed_identity
-            || crate::fileops::identity(&crate::fileops::open(to)?)? != observed_identity
-        {
-            return Err(Error::Conflict("restore identity changed".into()));
-        }
-        check()?;
-        let manifest_started = Instant::now();
-        source.files = fs::manifest(&root, 100_000)?;
-        metrics.manifest_ms = manifest_started.elapsed().as_millis() as u64;
-        source.revision += 1;
-        op.state = "succeeded".into();
-        check()?;
-        let journal_started = Instant::now();
-        let _coordinator = self.mutation_guard()?;
-        self.check_payload_capture(&original)?;
-        let current = self.operation(&previous.id)?;
-        if current.request != previous.request || current.state != previous.state {
-            return Err(Error::Conflict(
-                "restore journal changed during rename".into(),
-            ));
-        }
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
-        save_artifact(&tx, &source)?;
-        save_operation(&tx, &op)?;
-        check()?;
-        tx.commit()?;
-        metrics.journal_ms += journal_started.elapsed().as_millis() as u64;
         Ok(metrics)
+    }
+
+    /// Settle the journal of a restore that failed after journaling. Nothing
+    /// moved (old name intact, new name absent): the journal is cancelled.
+    /// The rename happened, wholly or as link-before-unlink: the startup
+    /// replay finishes it by content proof and commits the refreshed manifest.
+    /// An I/O failure while settling keeps the journal `running` for the
+    /// next retry or startup; any other refusal abandons it without touching
+    /// a file, as startup reconciliation does.
+    fn settle_failed_restore(
+        &self,
+        previous: &Operation,
+        source: &Artifact,
+        from: &Path,
+        to: &Path,
+        identity: &Identity,
+    ) {
+        let mut op = previous.clone();
+        let result = (|| -> Result<()> {
+            let moved = match std::fs::symlink_metadata(to) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error.into()),
+            };
+            if moved {
+                return self.replay_par_restore(&mut op, source);
+            }
+            let intact = crate::fileops::identity(&crate::fileops::open(from)?)?;
+            if !rename_transition_matches(identity, &intact) {
+                return Err(Error::Conflict(
+                    "restore source changed before its rename".into(),
+                ));
+            }
+            let _coordinator = self.mutation_guard()?;
+            self.check_reconciliation_source(&op, source)?;
+            op.state = "cancelled".into();
+            op.error = Some("abandoned: restore stopped before its rename; nothing moved".into());
+            save_operation(&self.db.lock().unwrap(), &op)
+        })();
+        let Err(error) = result else { return };
+        if matches!(error, Error::Io(_)) {
+            return;
+        }
+        let Ok(_coordinator) = self.mutation_guard() else {
+            return;
+        };
+        if self.check_reconciliation_source(previous, source).is_err() {
+            return;
+        }
+        let mut abandoned = previous.clone();
+        abandoned.state = "cancelled".into();
+        abandoned.error = Some(format!(
+            "abandoned: {error}; post-processing re-runs the transform"
+        ));
+        let _ = save_operation(&self.db.lock().unwrap(), &abandoned);
     }
 }
 
@@ -1804,41 +2062,11 @@ impl Inventory {
             }
             ended += 1;
         }
-        let unresolved: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM operations WHERE artifact=?1 AND state NOT IN ('succeeded','cancelled','failed','transferred') AND json_extract(data,'$.kind') IN ('par_restore','par_repair','extract','relocate'))",
-            [&source.id],
-            |row| row.get(0),
+        release_quiescent_source(
+            &tx,
+            &source,
+            "failed attempt's transforms ended; source is quiescent for disposal",
         )?;
-        let open_intent: bool = tx.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM relocation_intents WHERE artifact=?1 AND state IN {})",
-                super::intents::OPEN_STATES
-            ),
-            [&source.id],
-            |row| row.get(0),
-        )?;
-        let raw: String = tx.query_row(
-            "SELECT data FROM artifacts WHERE id=?1",
-            [&source.id],
-            |row| row.get(0),
-        )?;
-        let mut current: Artifact = serde_json::from_str(&raw)?;
-        if current.state == "transitioning"
-            && current.generation == source.generation
-            && !unresolved
-            && !open_intent
-        {
-            current.state = "active".into();
-            current.revision += 1;
-            current.updated_at = now();
-            save_artifact(&tx, &current)?;
-            event(
-                &tx,
-                &current.id,
-                "transform_ended",
-                "failed attempt's transforms ended; source is quiescent for disposal",
-            )?;
-        }
         tx.commit()?;
         if ended > 0 {
             tracing::info!(
@@ -2001,123 +2229,7 @@ impl Inventory {
             }
             let result = (|| -> Result<()> {
                 if op.kind == "par_restore" {
-                    let (mut source, old, new, identity, digest): (
-                        Artifact,
-                        PathBuf,
-                        PathBuf,
-                        Identity,
-                        String,
-                    ) = serde_json::from_str(&op.request)?;
-                    let root = self.verify(&source)?;
-                    let before = fs::open_relative(&root, &old.to_string_lossy());
-                    let after = fs::open_relative(&root, &new.to_string_lossy());
-                    let before_identity = match &before {
-                        Ok(file) => Some(fs::identity_for_file(file)?),
-                        Err(_) => None,
-                    };
-                    let after_identity = match &after {
-                        Ok(file) => Some(fs::identity_for_file(file)?),
-                        Err(_) => None,
-                    };
-                    let needs_hash = matches!(
-                        (&before, &after),
-                        (Ok(_), Ok(_)) | (Ok(_), Err(_)) | (Err(_), Ok(_))
-                    );
-                    let (before_digest, after_digest) = if needs_hash {
-                        let before_digest = before
-                            .as_ref()
-                            .ok()
-                            .map(|file| digest_open(&mut file.try_clone()?))
-                            .transpose()?;
-                        let after_digest = after
-                            .as_ref()
-                            .ok()
-                            .map(|file| digest_open(&mut file.try_clone()?))
-                            .transpose()?;
-                        let current_op = self.operation(&op.id)?;
-                        let current_source = self.get(&op.artifact)?;
-                        let before_rechecked = match &before {
-                            Ok(file) => Some(fs::identity_for_file(file)?),
-                            Err(_) => None,
-                        };
-                        let after_rechecked = match &after {
-                            Ok(file) => Some(fs::identity_for_file(file)?),
-                            Err(_) => None,
-                        };
-                        if current_op.state != "running"
-                            || current_source.generation != source.generation
-                            || current_source.path != source.path
-                            || before_rechecked != before_identity
-                            || after_rechecked != after_identity
-                        {
-                            return Err(Error::Conflict(
-                                "restore authority changed while verifying content".into(),
-                            ));
-                        }
-                        (before_digest, after_digest)
-                    } else {
-                        (None, None)
-                    };
-                    match (before, after) {
-                        (Ok(_), Ok(_))
-                            if before_identity.as_ref().is_some_and(|observed| {
-                                rename_transition_matches(&identity, observed)
-                            }) && after_identity.as_ref().is_some_and(|observed| {
-                                rename_transition_matches(&identity, observed)
-                            }) && before_identity
-                                .as_ref()
-                                .zip(after_identity.as_ref())
-                                .is_some_and(|(a, b)| a.same_object(b))
-                                && before_digest.as_deref() == Some(digest.as_str())
-                                && after_digest.as_deref() == Some(digest.as_str()) =>
-                        {
-                            fs::rename_exclusive(&source.path.join(&old), &source.path.join(&new))?;
-                        }
-                        (Ok(_file), Err(Error::Io(e)))
-                            if e.kind() == std::io::ErrorKind::NotFound
-                                && before_identity.as_ref() == Some(&identity)
-                                && before_digest.as_deref() == Some(digest.as_str()) =>
-                        {
-                            if let Some(parent) = new.parent() {
-                                crate::fileops::parents(&source.path, parent)?;
-                            }
-                            fs::rename_exclusive(&source.path.join(&old), &source.path.join(&new))?;
-                        }
-                        (Err(Error::Io(e)), Ok(_file))
-                            if e.kind() == std::io::ErrorKind::NotFound
-                                && after_identity.as_ref().is_some_and(|observed| {
-                                    rename_transition_matches(&identity, observed)
-                                })
-                                && after_digest.as_deref() == Some(digest.as_str()) => {}
-                        _ => {
-                            return Err(Error::Conflict(
-                                "interrupted restore has ambiguous identities".into(),
-                            ));
-                        }
-                    }
-                    let final_file = fs::open_relative(&root, &new.to_string_lossy())?;
-                    let final_identity = fs::identity_for_file(&final_file)?;
-                    if !rename_transition_matches(&identity, &final_identity)
-                        || digest_open(&mut final_file.try_clone()?)? != digest
-                        || fs::identity_for_file(&final_file)? != final_identity
-                        || crate::fileops::identity(&crate::fileops::open(
-                            &source.path.join(&new),
-                        )?)? != final_identity
-                    {
-                        return Err(Error::Conflict("restore replay content changed".into()));
-                    }
-                    let files = fs::manifest(&root, 100_000)?;
-                    let _coordinator = self.mutation_guard()?;
-                    self.check_reconciliation_source(&op, &current)?;
-                    source = self.get(&source.id)?;
-                    source.files = files;
-                    source.revision += 1;
-                    op.state = "succeeded".into();
-                    let mut db = self.db.lock().unwrap();
-                    let tx = db.transaction()?;
-                    save_artifact(&tx, &source)?;
-                    save_operation(&tx, &op)?;
-                    tx.commit()?;
+                    self.replay_par_restore(&mut op, &current)?;
                 } else {
                     let mut workspace: Workspace = serde_json::from_str(&op.request)?;
                     self.verify(&workspace.scratch)?;
@@ -2309,6 +2421,137 @@ impl Inventory {
                 "payload custody must be resolved before retrying post-processing".into(),
             ));
         }
+        Ok(())
+    }
+}
+
+impl Inventory {
+    /// Finish or settle one interrupted `par_restore` journal: the rename it
+    /// recorded either still has to happen (old name only), already happened
+    /// (new name only) or stopped between the link and the unlink of the
+    /// exclusive-rename fallback (both names, one object). Each case is
+    /// completed by content proof and the source manifest is refreshed in the
+    /// same commit that marks the journal `succeeded`. Startup reconciliation
+    /// and a restore that failed after journaling share this one path.
+    fn replay_par_restore(&self, op: &mut Operation, current: &Artifact) -> Result<()> {
+        let (mut source, old, new, identity, digest): (
+            Artifact,
+            PathBuf,
+            PathBuf,
+            Identity,
+            String,
+        ) = serde_json::from_str(&op.request)?;
+        let root = self.verify(&source)?;
+        let before = fs::open_relative(&root, &old.to_string_lossy());
+        let after = fs::open_relative(&root, &new.to_string_lossy());
+        let before_identity = match &before {
+            Ok(file) => Some(fs::identity_for_file(file)?),
+            Err(_) => None,
+        };
+        let after_identity = match &after {
+            Ok(file) => Some(fs::identity_for_file(file)?),
+            Err(_) => None,
+        };
+        let needs_hash = matches!(
+            (&before, &after),
+            (Ok(_), Ok(_)) | (Ok(_), Err(_)) | (Err(_), Ok(_))
+        );
+        let (before_digest, after_digest) = if needs_hash {
+            let before_digest = before
+                .as_ref()
+                .ok()
+                .map(|file| digest_open(&mut file.try_clone()?))
+                .transpose()?;
+            let after_digest = after
+                .as_ref()
+                .ok()
+                .map(|file| digest_open(&mut file.try_clone()?))
+                .transpose()?;
+            let current_op = self.operation(&op.id)?;
+            let current_source = self.get(&op.artifact)?;
+            let before_rechecked = match &before {
+                Ok(file) => Some(fs::identity_for_file(file)?),
+                Err(_) => None,
+            };
+            let after_rechecked = match &after {
+                Ok(file) => Some(fs::identity_for_file(file)?),
+                Err(_) => None,
+            };
+            if current_op.state != "running"
+                || current_source.generation != source.generation
+                || current_source.path != source.path
+                || before_rechecked != before_identity
+                || after_rechecked != after_identity
+            {
+                return Err(Error::Conflict(
+                    "restore authority changed while verifying content".into(),
+                ));
+            }
+            (before_digest, after_digest)
+        } else {
+            (None, None)
+        };
+        match (before, after) {
+            (Ok(_), Ok(_))
+                if before_identity
+                    .as_ref()
+                    .is_some_and(|observed| rename_transition_matches(&identity, observed))
+                    && after_identity
+                        .as_ref()
+                        .is_some_and(|observed| rename_transition_matches(&identity, observed))
+                    && before_identity
+                        .as_ref()
+                        .zip(after_identity.as_ref())
+                        .is_some_and(|(a, b)| a.same_object(b))
+                    && before_digest.as_deref() == Some(digest.as_str())
+                    && after_digest.as_deref() == Some(digest.as_str()) =>
+            {
+                fs::rename_exclusive(&source.path.join(&old), &source.path.join(&new))?;
+            }
+            (Ok(_file), Err(Error::Io(e)))
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && before_identity.as_ref() == Some(&identity)
+                    && before_digest.as_deref() == Some(digest.as_str()) =>
+            {
+                if let Some(parent) = new.parent() {
+                    crate::fileops::parents(&source.path, parent)?;
+                }
+                fs::rename_exclusive(&source.path.join(&old), &source.path.join(&new))?;
+            }
+            (Err(Error::Io(e)), Ok(_file))
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && after_identity
+                        .as_ref()
+                        .is_some_and(|observed| rename_transition_matches(&identity, observed))
+                    && after_digest.as_deref() == Some(digest.as_str()) => {}
+            _ => {
+                return Err(Error::Conflict(
+                    "interrupted restore has ambiguous identities".into(),
+                ));
+            }
+        }
+        let final_file = fs::open_relative(&root, &new.to_string_lossy())?;
+        let final_identity = fs::identity_for_file(&final_file)?;
+        if !rename_transition_matches(&identity, &final_identity)
+            || digest_open(&mut final_file.try_clone()?)? != digest
+            || fs::identity_for_file(&final_file)? != final_identity
+            || crate::fileops::identity(&crate::fileops::open(&source.path.join(&new))?)?
+                != final_identity
+        {
+            return Err(Error::Conflict("restore replay content changed".into()));
+        }
+        let files = fs::manifest(&root, 100_000)?;
+        let _coordinator = self.mutation_guard()?;
+        self.check_reconciliation_source(op, current)?;
+        source = self.get(&source.id)?;
+        source.files = files;
+        source.revision += 1;
+        op.state = "succeeded".into();
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        save_artifact(&tx, &source)?;
+        save_operation(&tx, op)?;
+        tx.commit()?;
         Ok(())
     }
 }
@@ -3005,5 +3248,207 @@ mod tests {
         let evidence = inventory.verified_custody_evidence(5, || Ok(())).unwrap();
         assert!(!evidence.consumed_inputs.contains("9f8e7d6c5b4a.part1.rar"));
         assert!(evidence.consumed_inputs.contains("Show.S01E01.part1.rar"));
+    }
+    fn journal_states(inventory: &Inventory, kind: &str) -> Vec<String> {
+        let db = inventory.db.lock().unwrap();
+        let mut statement = db
+            .prepare(
+                "SELECT state FROM operations WHERE json_extract(data,'$.kind')=?1 ORDER BY rowid",
+            )
+            .unwrap();
+        statement
+            .query_map([kind], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    fn is_enospc(error: &Error) -> bool {
+        matches!(error, Error::Io(io) if io.raw_os_error() == Some(libc::ENOSPC))
+    }
+
+    /// nuc4, jobs 4967/4971: the extract journal committed, then the scratch
+    /// mkdir hit ENOSPC. The retry reopened that journal, verified a scratch
+    /// directory that was never created, failed `filesystem: No such file or
+    /// directory`, and the failed job's source was disposed. A full volume
+    /// must hold the job with its bytes and let the retry allocate afresh.
+    #[test]
+    fn out_of_space_allocating_a_workspace_settles_and_the_retry_allocates() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("processing");
+        std::fs::create_dir(&root).unwrap();
+        let inventory = Inventory::open(&temp.path().join("state")).unwrap();
+        let source = root.join("job");
+        inventory.allocate(5, &root, &source).unwrap();
+        std::fs::write(source.join("archive.part01.rar"), b"downloaded bytes").unwrap();
+
+        fs::CREATE_DIR_FAILURE.with(|failure| failure.set(Some(libc::ENOSPC)));
+        let error = inventory.workspace(5, "extract", "abc").unwrap_err();
+        assert!(is_enospc(&error), "{error}");
+        assert_eq!(journal_states(&inventory, "extract"), ["cancelled"]);
+        assert_eq!(inventory.for_job(5).unwrap().unwrap().state, "active");
+        assert_eq!(
+            std::fs::read(source.join("archive.part01.rar")).unwrap(),
+            b"downloaded bytes"
+        );
+
+        let workspace = inventory.workspace(5, "extract", "abc").unwrap();
+        assert!(workspace.scratch.path.is_dir());
+        assert_eq!(
+            journal_states(&inventory, "extract"),
+            ["cancelled", "running"]
+        );
+    }
+
+    /// The state an earlier build left behind (or a settlement that itself
+    /// failed): a `running` journal whose scratch is still `allocating` and
+    /// has no directory. Reopening must settle it, not verify it.
+    #[test]
+    fn reopening_an_unallocated_workspace_journal_allocates_afresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("processing");
+        std::fs::create_dir(&root).unwrap();
+        let inventory = Inventory::open(&temp.path().join("state")).unwrap();
+        let source = root.join("job");
+        inventory.allocate(5, &root, &source).unwrap();
+        std::fs::write(source.join("archive.rar"), b"downloaded bytes").unwrap();
+        fs::CREATE_DIR_FAILURE.with(|failure| failure.set(Some(libc::ENOSPC)));
+        inventory.workspace(5, "extract", "abc").unwrap_err();
+        let raw: String = inventory
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT data FROM operations WHERE json_extract(data,'$.kind')='extract'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut op: Operation = serde_json::from_str(&raw).unwrap();
+        let workspace: Workspace = serde_json::from_str(&op.request).unwrap();
+        op.state = "running".into();
+        op.error = None;
+        let mut scratch = inventory.get(&workspace.scratch.id).unwrap();
+        scratch.state = "allocating".into();
+        scratch.hold = Some("transform workspace".into());
+        let mut held = inventory.for_job(5).unwrap().unwrap();
+        held.state = "transitioning".into();
+        {
+            let db = inventory.db.lock().unwrap();
+            save_operation(&db, &op).unwrap();
+            save_artifact(&db, &scratch).unwrap();
+            save_artifact(&db, &held).unwrap();
+        }
+        assert!(!scratch.path.exists());
+
+        let reopened = inventory.workspace(5, "extract", "abc").unwrap();
+        assert_ne!(reopened.operation_id, op.id);
+        assert!(reopened.scratch.path.is_dir());
+        assert_eq!(
+            journal_states(&inventory, "extract"),
+            ["cancelled", "running"]
+        );
+        assert_eq!(inventory.get(&scratch.id).unwrap().state, "source_gone");
+    }
+
+    #[test]
+    fn out_of_space_creating_an_attempt_rolls_it_back_for_the_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("processing");
+        std::fs::create_dir(&root).unwrap();
+        let inventory = Inventory::open(&temp.path().join("state")).unwrap();
+        let source = root.join("job");
+        inventory.allocate(5, &root, &source).unwrap();
+        std::fs::write(source.join("archive.rar"), b"downloaded bytes").unwrap();
+        let mut workspace = inventory.workspace(5, "extract", "abc").unwrap();
+        fs::CREATE_DIR_FAILURE.with(|failure| failure.set(Some(libc::ENOSPC)));
+        let error = inventory
+            .begin_workspace_attempt(&mut workspace)
+            .unwrap_err();
+        assert!(is_enospc(&error), "{error}");
+        let journaled: Workspace = serde_json::from_str(
+            &inventory
+                .operation(&workspace.operation_id)
+                .unwrap()
+                .request,
+        )
+        .unwrap();
+        assert!(journaled.attempts.is_empty());
+
+        let mut reopened = inventory.workspace(5, "extract", "abc").unwrap();
+        assert_eq!(reopened.operation_id, workspace.operation_id);
+        let attempt = inventory.begin_workspace_attempt(&mut reopened).unwrap();
+        assert!(attempt.ends_with("attempt-1") && attempt.is_dir());
+    }
+
+    fn restore_fixture() -> (tempfile::TempDir, Inventory, PathBuf, Vec<u8>) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("processing");
+        std::fs::create_dir(&root).unwrap();
+        let inventory = Inventory::open(&temp.path().join("state")).unwrap();
+        let source = root.join("job");
+        inventory.allocate(5, &root, &source).unwrap();
+        let bytes = vec![7; 200_000];
+        std::fs::write(source.join("a1b2c3d4"), &bytes).unwrap();
+        (temp, inventory, source, bytes)
+    }
+
+    /// ENOSPC from the rename itself: nothing moved, so the journal is
+    /// cancelled and the retry after space frees renames normally.
+    #[test]
+    fn out_of_space_on_the_restore_rename_cancels_its_journal() {
+        let (_temp, inventory, source, bytes) = restore_fixture();
+        let (from, to) = (source.join("a1b2c3d4"), source.join("release.part01.rar"));
+        fs::RENAME_FAILURE.with(|failure| failure.set(Some(libc::ENOSPC)));
+        let error = inventory.restore_file(5, &from, &to).unwrap_err();
+        assert!(is_enospc(&error), "{error}");
+        assert_eq!(journal_states(&inventory, "par_restore"), ["cancelled"]);
+        assert_eq!(std::fs::read(&from).unwrap(), bytes);
+        assert!(!to.exists());
+
+        inventory.restore_file(5, &from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), bytes);
+        // The re-run takes over the cancelled journal's deterministic key.
+        assert_eq!(journal_states(&inventory, "par_restore"), ["succeeded"]);
+    }
+
+    /// ENOSPC after the rename took effect, before the journal and manifest
+    /// committed. The restore finishes its own journal by content proof, so
+    /// the manifest names the new path and custody evidence (which opens the
+    /// manifest's paths) does not meet a name that no longer exists.
+    #[test]
+    fn out_of_space_after_the_restore_rename_commits_the_rename() {
+        let (_temp, inventory, source, bytes) = restore_fixture();
+        let (from, to) = (source.join("a1b2c3d4"), source.join("release.part01.rar"));
+        let input = crate::fileops::open(&from).unwrap();
+        let proof = crate::fileops::ContentProof {
+            identity: fs::identity_for_file(&input).unwrap(),
+            sha256: digest_open(&mut input.try_clone().unwrap()).unwrap(),
+        };
+        drop(input);
+        let calls = std::cell::Cell::new(0);
+        // Checkpoints 1-3 precede the rename; the 4th is the readback's first.
+        let checkpoint = || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 4 {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            Ok(())
+        };
+        let error = inventory
+            .restore_file_with_proof_observed(5, &from, &to, &proof, &checkpoint, &|_| {})
+            .unwrap_err();
+        assert!(is_enospc(&error), "{error}");
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(&to).unwrap(), bytes);
+        assert_eq!(journal_states(&inventory, "par_restore"), ["succeeded"]);
+        let current = inventory.for_job(5).unwrap().unwrap();
+        assert!(current.files.iter().any(|f| f.path == "release.part01.rar"));
+        assert!(!current.files.iter().any(|f| f.path == "a1b2c3d4"));
+        let evidence = inventory.verified_custody_evidence(5, || Ok(())).unwrap();
+        assert_eq!(
+            evidence.restored.get("a1b2c3d4").map(String::as_str),
+            Some("release.part01.rar")
+        );
     }
 }
