@@ -4191,11 +4191,19 @@ async fn process_job_ctx_from_inner(
                 let mut workspace = engine
                     .artifacts()
                     .workspace(job_id.0, "extract", &token)
-                    .map_err(|e| PostError::Subprocess(e.to_string()))?;
+                    .map_err(|e| {
+                        PostError::artifact_at("create extraction workspace in", &dir, e, |e| {
+                            e.to_string()
+                        })
+                    })?;
                 engine
                     .artifacts()
                     .bind_extraction_inputs(&mut workspace, &archive_inputs)
-                    .map_err(|e| PostError::Subprocess(e.to_string()))?;
+                    .map_err(|e| {
+                        PostError::artifact_at("bind extraction inputs in", &dir, e, |e| {
+                            e.to_string()
+                        })
+                    })?;
                 if engine
                     .artifacts()
                     .extraction_published(&workspace)
@@ -4219,7 +4227,14 @@ async fn process_job_ctx_from_inner(
                 let attempt = engine
                     .artifacts()
                     .begin_workspace_attempt(&mut workspace)
-                    .map_err(|e| PostError::Subprocess(e.to_string()))?;
+                    .map_err(|e| {
+                        PostError::artifact_at(
+                            "begin extraction attempt in",
+                            &workspace.scratch.path,
+                            e,
+                            |e| e.to_string(),
+                        )
+                    })?;
                 let mut staging = attempt.join("output");
                 // Extraction is fenced: everything lands in the lease's
                 // staging dir and is renamed into place only on success
@@ -4303,11 +4318,25 @@ async fn process_job_ctx_from_inner(
                                 workspace = engine
                                     .artifacts()
                                     .workspace(job_id.0, "extract", &token)
-                                    .map_err(|e| PostError::Subprocess(e.to_string()))?;
+                                    .map_err(|e| {
+                                        PostError::artifact_at(
+                                            "create extraction workspace in",
+                                            &dir,
+                                            e,
+                                            |e| e.to_string(),
+                                        )
+                                    })?;
                                 let attempt = engine
                                     .artifacts()
                                     .begin_workspace_attempt(&mut workspace)
-                                    .map_err(|e| PostError::Subprocess(e.to_string()))?;
+                                    .map_err(|e| {
+                                        PostError::artifact_at(
+                                            "begin extraction attempt in",
+                                            &workspace.scratch.path,
+                                            e,
+                                            |e| e.to_string(),
+                                        )
+                                    })?;
                                 staging = attempt.join("output");
                                 r = ex
                                     .extract_with_passwords(
@@ -4395,7 +4424,14 @@ async fn process_job_ctx_from_inner(
                             commit_staging(&output, &source)?;
                             inventory
                                 .finish_extraction(&completed, &output)
-                                .map_err(|e| PostError::Subprocess(e.to_string()))
+                                .map_err(|e| {
+                                    PostError::artifact_at(
+                                        "finish extraction into",
+                                        &output,
+                                        e,
+                                        |e| e.to_string(),
+                                    )
+                                })
                         })
                         .await?;
                     unpacked_any = true;
@@ -4524,7 +4560,9 @@ async fn process_job_ctx_from_inner(
                         } else {
                             inventory.relocate_checked(job_id.0, &to, &|| control.checkpoint())
                         };
-                        result.map_err(|e| PostError::Subprocess(e.to_string()))
+                        result.map_err(|e| {
+                            PostError::artifact_at("relocate to", &to, e, |e| e.to_string())
+                        })
                     })
                     .await;
                 stages.finish().await;
