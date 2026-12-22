@@ -152,6 +152,8 @@ named as in the table. Titles, speeds and sizes in them are invented.
 | `tv-detail` | Cinema, TV item | Title, metadata, pills, actions, selection line and synopsis on the first screen; Resume is default focus; the episodes row is reachable with Down and scrolls fully into view |
 | `tv-player` | Cinema, TV player | Title, pills and playback-method badge top-leading; audio, subtitle and stats controls above the scrubber; panel tabs below it; everything on a dark scrim, nothing translucent |
 | `tv-live` | Cinema, TV Live TV | Mini-guide over playing video: channel banner, three channel rows, a "now" line, the current programme focused; Back closes it |
+| `tv-library` | Cinema, TV library | One toolbar row (Back, title and count, search as an icon, then Sort, Show, Files and View as chips naming the current choice) that stays on screen while the posters scroll; two full rows of posters, about nine across, on the first screen; the first poster is default focus; Up reaches the toolbar |
+| `tv-guide` | Cinema, TV full Live TV guide | Every programme is a tile with a visible edge, never bare text; airing tiles are filled more strongly than upcoming ones (lighter in dark, darker in light) and carry a progress line; the watched programme has an accent edge and a play glyph; the "now" line is the accent; focus follows §5 |
 | `web-library` | Cinema, web library | Sidebar shell; title with count; search; Grid / Rows / List; sort and filter chips; a poster grid that fills the width |
 | `web-cluster` | Cinema, web Settings → Cluster | One node table; a node expands in place to its job cards; database and background-work settings as grouped rows; a danger zone last |
 | `ipad-home` | Cinema, iPad home | Top tab pill, sidebar toggle, rows with a cut-off item signalling scroll |
@@ -159,10 +161,14 @@ named as in the table. Titles, speeds and sizes in them are invented.
 | `curator-item` | Curator, web item page | Header with poster, state and actions; the stepper; current-step card with reason and Runner link; match card; history table |
 | `runner-queue` | Runner, web queue | Sticky status strip; dense queue table; batch bar on selection; density choice |
 
-Screens with no rendering (search, the full Live TV guide, library on TV,
-every Android client, Curator and Runner mobile) are built from §2–§5 and the
-design reference. Say in the plan's execution log which screens were built
-that way, so the owner knows what he has not seen a picture of.
+`tv-library` and `tv-guide` were added after the first ten. The owner approved
+the guide on 2026-12-10 and the library, redrawn at the app's poster size, on
+2026-12-21.
+
+Screens with no rendering (search, every Android phone and tablet screen,
+Curator and Runner mobile) are built from §2–§5 and the design reference. Say
+in the plan's execution log which screens were built that way, so the owner
+knows what he has not seen a picture of.
 
 ## 7. Non-goals — do not do these
 

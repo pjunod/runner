@@ -155,8 +155,10 @@ or while a picker is open · focused card scale 1.05–1.08 · skip 10 s.
   then collections. The user's library is the hero. No autoplaying carousel.
 - **Library:** Grid, Rows and List share one data set and one sort. Sort and
   filters are visible chips. Large libraries get a jump bar.
-- **Poster columns:** compact 3 · medium 4–5 · expanded 6 · large 7–8 ·
-  extra-large 8–10 · tvOS 6–7 · Android TV 5–6.
+- **Poster columns:** compact 2–3 · medium 4–5 · expanded 6 · large 7–8 ·
+  extra-large 8–10 · tvOS 6–7 · Android TV about 9, with two full rows on the
+  first screen [House]. Where a client has a Poster size setting, these are
+  its Medium.
 - **Item detail, top to bottom:** backdrop with scrim and title · one line of
   metadata · quality pills · Play or Resume with time left · secondary
   actions · one line showing the current audio, subtitle and version choice
