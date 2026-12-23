@@ -13,7 +13,9 @@
 // What the contrast part measures is the palette's tokens, pairwise: each
 // text token on each surface token, and --on-accent on --accent. It does
 // not render the page, so a colour written by script (healthColor()'s
-// inline hsl) or composited over a tinted row is outside what it sees.
+// inline hsl) or composited over a tinted row is outside what it sees. The
+// "washes and dimming" part covers the shared rules that would undo those
+// ratios: a status colour on a wash of itself, and text faded by opacity.
 //
 // No npm, no browser: `node ui_contrast_harness.js path/to/index.html`.
 "use strict";
@@ -210,9 +212,54 @@ function scopeProblems(cssText) {
   if (/--mq-|data-density|marquee/i.test(bare)) problems.push("outside the Marquee markers, CSS uses a Marquee variable, density or the Marquee id");
   return problems;
 }
+// --- washes and dimming ------------------------------------------------------
+// The page's shared rules draw some status text on a wash of its own colour
+// and fade some rows with opacity. Both can take a passing pair under 4.5:1,
+// so each such rule needs a Marquee palette rule for the same selector that
+// removes it. Named exceptions carry no text to read, or are disabled
+// controls, which WCAG 1.4.3 exempts.
+const NO_TEXT = new Set(["#spark"]);
+function over(fg, bg, a) {
+  const at = (h, i) => parseInt(h.slice(i, i + 2), 16);
+  return "#" + [1, 3, 5].map((i) => Math.round(at(fg, i) * a + at(bg, i) * (1 - a)).toString(16).padStart(2, "0")).join("");
+}
+function declarations(css) {
+  const out = [];
+  for (const m of css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g))
+    for (const sel of selectorList(m[1])) out.push([sel, m[2].replace(/\s+/g, " ")]);
+  return out;
+}
+function washFails(name, share) {
+  return [dark, light].some((t) => t && SURFACES.some((bg) => ratio(t[name], over(t[name], t[bg], share)) < 4.5));
+}
+function uncovered(css) {
+  const rules = declarations(css);
+  const cleared = (sel, re) => rules.some(([s, body]) => s === `:root[data-palette="marquee"] ${sel}` && re.test(body));
+  const problems = [];
+  let seen = 0;
+  for (const [sel, body] of rules) {
+    if (/^:root|:disabled/.test(sel) || NO_TEXT.has(sel)) continue;
+    const dim = /(?:^|[ ;])opacity: ?(0?\.\d+)/.exec(body);
+    if (dim) seen++;
+    if (dim && !cleared(sel, /opacity: ?1\b/)) problems.push(`"${sel}" fades its text to ${dim[1]}`);
+    const wash = /background(?:-color)?: ?color-mix\(in srgb, ?(currentColor|var\(--([\w-]+)\)) ([\d.]+)%, ?transparent\)/.exec(body);
+    if (!wash) continue;
+    const colour = (/(?:^|[ ;])color: ?var\(--([\w-]+)\)/.exec(body) || [])[1];
+    seen++;
+    // currentColor and a script-set tone can be any status colour.
+    const own = wash[1] === "currentColor" || wash[2] === "sync-tone" ? ["ok", "warn", "bad", "muted"] : wash[2] === colour ? [colour] : [];
+    if (own.some((name) => TEXT.includes(name) && washFails(name, wash[3] / 100)) && !cleared(sel, /background: ?transparent/))
+      problems.push(`"${sel}" draws ${own.join("/")} text on a ${wash[3]}% wash of itself`);
+  }
+  // The page has a dozen such rules; finding few means the parsing broke.
+  if (seen < 10) problems.push(`only ${seen} fading or washed rules found; the scan is not reading the page`);
+  return problems;
+}
 const allStyle = [...html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/g)].map((m) => m[1]).join("\n");
 const scope = scopeProblems(allStyle);
 ok(!scope.length, "Marquee CSS is not fully scoped:\n    " + scope.join("\n    "));
+const faded = uncovered(allStyle);
+ok(!faded.length, "text under 4.5:1 in Marquee:\n    " + faded.join("\n    "));
 
 if (failures.length) {
   console.error("UI CONTRAST FAILURES:");
