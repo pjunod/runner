@@ -5386,7 +5386,9 @@ async fn cached_url_resolution_survives_failed_snapshot_and_offline_restart() {
     ))
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // A hang guard, not a latency bound: every step here waits on fsync, so
+    // on a runner with a busy disk a healthy restart can outlast 5 seconds.
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             if engine
                 .export_job(id)
@@ -5396,7 +5398,7 @@ async fn cached_url_resolution_survives_failed_snapshot_and_offline_restart() {
             {
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await

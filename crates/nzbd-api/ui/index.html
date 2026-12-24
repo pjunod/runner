@@ -190,6 +190,22 @@ try {
     --muted:#656A79;--line:#DCDFE5;--accent:#4F46E5;--on-accent:#FFFFFF;--accent-text:#4338CA;
     --ok:#18794E;--warn:#8A5A00;--bad:#C5312A;--track:#ECEEF2;--radius:8px;
   }
+  /* A status colour is 4.5:1 on every surface but not on a wash of itself in
+     light mode, so Marquee drops the wash and keeps the text and border. */
+  :root[data-palette="marquee"] .st,
+  :root[data-palette="marquee"] .ho,
+  :root[data-palette="marquee"] .sync-badge,
+  :root[data-palette="marquee"] .acts .del.armed,
+  :root[data-palette="marquee"] button.active,
+  :root[data-palette="marquee"] .queue-loading,
+  :root[data-palette="marquee"] #hold,
+  :root[data-palette="marquee"] #restart-banner,
+  :root[data-palette="marquee"] #offline { background: transparent; }
+  /* Dimming takes text under 4.5:1: a hidden or in-flight row steps down to
+     the muted colour instead of fading. */
+  :root[data-palette="marquee"] tr.hidden-row td,
+  :root[data-palette="marquee"] tr.pending td { opacity: 1; color: var(--muted); }
+  :root[data-palette="marquee"] .sec-count { opacity: 1; }
   /* marquee:end */
   * { box-sizing: border-box; }
   /* `hidden` is a promise the page makes to itself, and the UA stylesheet

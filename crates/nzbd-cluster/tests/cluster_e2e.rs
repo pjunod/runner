@@ -2872,7 +2872,9 @@ async fn terminal_empty_cluster_fixture(keep: bool) {
     // only after its descriptor is resolved and verified; Resume is not a
     // valid action on the provisional Fetching row.
     async fn verified_paused(engine: &nzbd_engine::EngineHandle, id: nzbd_types::JobId) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        // A refused durable save of the admission is retried about 30 seconds
+        // later, so allow for that one retry.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         loop {
             match engine.export_job(id).await {
                 Ok(Some(job)) if job.status == nzbd_types::JobStatus::Paused => break,
@@ -2993,7 +2995,10 @@ async fn terminal_empty_cluster_fixture(keep: bool) {
         .clone();
     let cleanup_debug = std::cell::Cell::new(false);
     let cleanup_started = tokio::time::Instant::now();
-    wait_for("exact terminal source disposition acknowledged",30,||{
+    // The worker disposes of its own failed copy while the leader's cleanup
+    // asks for the same one. If the leader asks mid-disposal it is refused and
+    // tries again 30 to 33 seconds later, so allow for that one retry.
+    wait_for("exact terminal source disposition acknowledged",90,||{
         let (code,body)=http(&authority.url,"GET",&format!("/api/v1/deliveries/{id}"),b"");
         if cleanup_started.elapsed().as_secs()>12&&!cleanup_debug.replace(true){eprintln!("private copy disposition code={code} {body}; authority source={:?}; worker source={:?}",authority.runtime.engine.artifacts().for_job(entry.job.0).ok().flatten().map(|a|(a.id,a.generation,a.path,a.state,a.error)),worker.runtime.engine.artifacts().for_job(entry.job.0).ok().flatten().map(|a|(a.id,a.generation,a.path,a.state,a.error)));}
         // Contract v2 §2.2 (0.9.0): an empty/junk-only completion is
