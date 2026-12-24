@@ -238,7 +238,7 @@ function uncovered(css) {
   const problems = [];
   let seen = 0;
   for (const [sel, body] of rules) {
-    if (/^:root|:disabled/.test(sel) || NO_TEXT.has(sel)) continue;
+    if (sel.startsWith(":root") || sel.includes(":disabled") || NO_TEXT.has(sel)) continue;
     const dim = /(?:^|[ ;])opacity: ?(0?\.\d+)/.exec(body);
     if (dim) seen++;
     if (dim && !cleared(sel, /opacity: ?1\b/)) problems.push(`"${sel}" fades its text to ${dim[1]}`);
