@@ -11,6 +11,7 @@ nzbd-nzb = { workspace = true }
 nzbd-yenc = { workspace = true }
 nzbd-par2 = { workspace = true }
 nzbd-nntp = { workspace = true }
+nzbd-probe = { workspace = true }
 nzbd-state = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

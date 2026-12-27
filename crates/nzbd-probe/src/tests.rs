@@ -60,7 +60,7 @@ async fn loose_media_reads_only_the_articles_it_needs() {
         16_000,
     );
     let ns = NservBuilder::new().with_post(&post).start().await.unwrap();
-    let h = head(probe(post.nzb.as_bytes(), vec![server(ns.port())], 40_000).await);
+    let h = head(probe(post.nzb.as_bytes(), vec![server(ns.port())], None, 40_000).await);
     assert_eq!(h.file, "Title.2021.2160p.mkv");
     assert_eq!(h.file_size, media.len() as u64);
     assert_eq!(h.path, vec!["yenc"]);
@@ -92,7 +92,7 @@ async fn store_mode_rar_is_unwrapped_from_the_first_volume() {
             20_000,
         );
         let ns = NservBuilder::new().with_post(&post).start().await.unwrap();
-        let h = head(probe(post.nzb.as_bytes(), vec![server(ns.port())], 50_000).await);
+        let h = head(probe(post.nzb.as_bytes(), vec![server(ns.port())], None, 50_000).await);
         assert_eq!(h.file, "Title.2021.mkv", "{label}");
         assert_eq!(h.path, vec!["yenc", "rar-store"], "{label}");
         assert_eq!(h.bytes, media[..50_000], "{label}");
@@ -120,7 +120,7 @@ async fn refusals_name_their_reason() {
         let post = build_post("Title", &[("Title.part1.rar", volume)], 20_000);
         let ns = NservBuilder::new().with_post(&post).start().await.unwrap();
         assert_eq!(
-            reason(probe(post.nzb.as_bytes(), vec![server(ns.port())], 10_000).await),
+            reason(probe(post.nzb.as_bytes(), vec![server(ns.port())], None, 10_000).await),
             want,
             "{label}"
         );
@@ -135,19 +135,19 @@ async fn refusals_name_their_reason() {
         .await
         .unwrap();
     assert_eq!(
-        reason(probe(post.nzb.as_bytes(), vec![server(ns.port())], 10_000).await),
+        reason(probe(post.nzb.as_bytes(), vec![server(ns.port())], None, 10_000).await),
         Reason::MissingArticles
     );
 
     let post = build_post("Title", &[("Title.par2", prng_bytes(1, 500))], 20_000);
     let ns = NservBuilder::new().with_post(&post).start().await.unwrap();
     assert_eq!(
-        reason(probe(post.nzb.as_bytes(), vec![server(ns.port())], 10_000).await),
+        reason(probe(post.nzb.as_bytes(), vec![server(ns.port())], None, 10_000).await),
         Reason::NoMedia
     );
 
     assert_eq!(
-        reason(probe(b"<not an nzb", vec![server(1)], 10).await),
+        reason(probe(b"<not an nzb", vec![server(1)], None, 10).await),
         Reason::Unreadable
     );
 }
@@ -163,7 +163,7 @@ async fn a_hole_ends_the_head_and_is_counted() {
         .start()
         .await
         .unwrap();
-    let h = head(probe(post.nzb.as_bytes(), vec![server(ns.port())], 90_000).await);
+    let h = head(probe(post.nzb.as_bytes(), vec![server(ns.port())], None, 90_000).await);
     assert_eq!(h.bytes, media[..40_000]);
     assert_eq!(h.articles_missing, 1);
 }
@@ -182,7 +182,15 @@ async fn a_backup_tier_fills_what_the_main_server_lost() {
     let backup = NservBuilder::new().with_post(&post).start().await.unwrap();
     let mut b = server(backup.port());
     b.tier = 1;
-    let h = head(probe(post.nzb.as_bytes(), vec![b, server(main.port())], 30_000).await);
+    let h = head(
+        probe(
+            post.nzb.as_bytes(),
+            vec![b, server(main.port())],
+            None,
+            30_000,
+        )
+        .await,
+    );
     assert_eq!(h.bytes, media[..30_000]);
     assert_eq!(h.articles_missing, 0);
     assert_eq!(backup.hits(&first), 1);
@@ -200,7 +208,7 @@ async fn an_obfuscated_set_is_searched_for_its_first_volume() {
         20_000,
     );
     let ns = NservBuilder::new().with_post(&post).start().await.unwrap();
-    let h = head(probe(post.nzb.as_bytes(), vec![server(ns.port())], 30_000).await);
+    let h = head(probe(post.nzb.as_bytes(), vec![server(ns.port())], None, 30_000).await);
     assert_eq!(h.file, "Title.mkv");
     assert_eq!(h.bytes, media[..30_000]);
 }
@@ -225,10 +233,13 @@ async fn refusing_server() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsiz
 async fn a_server_that_will_not_talk_is_not_called_missing_articles() {
     let post = build_post("Title", &[("Title.mkv", mkv(60_000))], 20_000);
     let (port, accepted) = refusing_server().await;
-    match probe(post.nzb.as_bytes(), vec![server(port)], 50_000).await {
+    match probe(post.nzb.as_bytes(), vec![server(port)], None, 50_000).await {
         Outcome::Unavailable { reason, detail } => {
             assert_eq!(reason, Reason::Unreadable);
-            assert!(detail.contains("no news server answered"), "{detail}");
+            assert!(
+                detail.contains("no news server answered (nserv: "),
+                "{detail}"
+            );
         }
         Outcome::Head(h) => panic!("head of {}", h.file),
     }
@@ -243,7 +254,7 @@ async fn a_dead_main_server_is_tried_once_and_the_backup_serves_the_head() {
     let backup = NservBuilder::new().with_post(&post).start().await.unwrap();
     let mut b = server(backup.port());
     b.tier = 1;
-    let h = head(probe(post.nzb.as_bytes(), vec![server(port), b], 50_000).await);
+    let h = head(probe(post.nzb.as_bytes(), vec![server(port), b], None, 50_000).await);
     assert_eq!(h.bytes, media[..50_000]);
     // Three articles, one connection attempt on the dead server.
     assert_eq!(h.articles, 3);
@@ -256,7 +267,7 @@ async fn a_stored_member_that_is_not_media_is_not_returned() {
     let post = build_post("Title", &[("Title.part1.rar", volume)], 20_000);
     let ns = NservBuilder::new().with_post(&post).start().await.unwrap();
     assert_eq!(
-        reason(probe(post.nzb.as_bytes(), vec![server(ns.port())], 10_000).await),
+        reason(probe(post.nzb.as_bytes(), vec![server(ns.port())], None, 10_000).await),
         Reason::NoMedia
     );
 }

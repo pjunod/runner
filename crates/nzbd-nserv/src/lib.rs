@@ -42,6 +42,7 @@ struct StoredArticle {
 pub struct NservBuilder {
     articles: HashMap<String, StoredArticle>,
     credentials: Option<(String, String)>,
+    connection_limit: Option<u32>,
 }
 
 impl NservBuilder {
@@ -82,6 +83,12 @@ impl NservBuilder {
         self
     }
 
+    /// Refuse connections past this many at once, as a provider does.
+    pub fn connection_limit(mut self, limit: u32) -> Self {
+        self.connection_limit = Some(limit);
+        self
+    }
+
     pub async fn start(self) -> std::io::Result<Nserv> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -91,6 +98,7 @@ impl NservBuilder {
         let inner = Arc::new(Inner {
             articles: self.articles,
             credentials: self.credentials,
+            connection_limit: self.connection_limit,
             hits: hits.clone(),
             concurrency: concurrency.clone(),
         });
@@ -123,6 +131,7 @@ impl NservBuilder {
 struct Inner {
     articles: HashMap<String, StoredArticle>,
     credentials: Option<(String, String)>,
+    connection_limit: Option<u32>,
     hits: Arc<Mutex<HashMap<String, u32>>>,
     concurrency: Arc<Concurrency>,
 }
@@ -138,6 +147,7 @@ pub struct Nserv {
 #[derive(Default)]
 struct Concurrency {
     current: std::sync::atomic::AtomicU32,
+    accepted: std::sync::atomic::AtomicU32,
     max: std::sync::atomic::AtomicU32,
 }
 
@@ -147,6 +157,7 @@ impl ConnGuard {
         use std::sync::atomic::Ordering;
         let now = c.current.fetch_add(1, Ordering::SeqCst) + 1;
         c.max.fetch_max(now, Ordering::SeqCst);
+        c.accepted.fetch_add(1, Ordering::SeqCst);
         ConnGuard(c)
     }
 }
@@ -183,6 +194,13 @@ impl Nserv {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Connections clients have opened since start, refused ones included.
+    pub fn total_connections(&self) -> u32 {
+        self.concurrency
+            .accepted
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn stop(&self) {
         let _ = self.shutdown.send(true);
     }
@@ -196,12 +214,23 @@ impl Drop for Nserv {
 
 async fn handle_conn(sock: TcpStream, inner: Arc<Inner>, mut shutdown: watch::Receiver<bool>) {
     let _guard = ConnGuard::new(inner.concurrency.clone());
+    let open = inner
+        .concurrency
+        .current
+        .load(std::sync::atomic::Ordering::SeqCst);
     sock.set_nodelay(true).ok();
     let mut io = BufReader::new(sock);
     let mut line = String::new();
     let mut authed_user: Option<String> = None;
     let mut authed = inner.credentials.is_none();
 
+    if inner.connection_limit.is_some_and(|limit| open > limit) {
+        let _ = io
+            .get_mut()
+            .write_all(b"502 too many connections\r\n")
+            .await;
+        return;
+    }
     if io
         .get_mut()
         .write_all(b"200 nzbd-nserv ready\r\n")

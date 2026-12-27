@@ -31,9 +31,9 @@ pub const CAPABILITY: &str = "release-probe-v1";
 /// the article reads.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Probes running at once. Each opens one connection per news server beside
-/// the download pool's, so this bounds the extra connections a burst of
-/// search results can put on the provider account (and on running jobs).
+/// Probes running at once. Each has one article outstanding, read on a
+/// download connection between batches, so this bounds how many connections a
+/// burst of search results can borrow from running jobs.
 const MAX_CONCURRENT: usize = 2;
 
 /// Longest string a probe record keeps: names come from strangers' NZBs.
@@ -194,7 +194,12 @@ pub(crate) async fn probe_release(
     };
     let outcome = match tokio::time::timeout_at(deadline, log.gate.acquire()).await {
         Ok(Ok(_permit)) => {
-            match tokio::time::timeout_at(deadline, nzbd_probe::probe(&nzb, servers, want)).await {
+            match tokio::time::timeout_at(
+                deadline,
+                nzbd_probe::probe(&nzb, servers, Some(state.engine.article_pool()), want),
+            )
+            .await
+            {
                 Ok(o) => o,
                 Err(_) => late("the news servers did not answer in time"),
             }

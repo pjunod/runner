@@ -1799,6 +1799,9 @@ impl Owner {
             })
             .map(|(job, transfer, generation)| (JobId(job), (transfer, generation)))
             .collect();
+        // Until a cluster grants something else, what the pool started with:
+        // a server missing from the published map is parked.
+        let cluster_budgets = budget_tx.borrow().allowances.clone();
         let mut owner = Owner {
             state,
             admission_adoption: None,
@@ -1916,9 +1919,9 @@ impl Owner {
             persist,
             worker_mode: !persist,
             persist_guard,
+            cluster_budgets,
             budget_tx,
             budget_generation: 0,
-            cluster_budgets: HashMap::new(),
             user_conn_caps: HashMap::new(),
             shared,
             events,
@@ -2144,7 +2147,9 @@ impl Owner {
 
     /// Publish the effective per-server connection allowance: the smaller
     /// of what the cluster grants this node and what the operator asked
-    /// for. An absent entry on either side means "no opinion".
+    /// for. The pool parks a server absent from the result, so the cluster
+    /// side starts as what the pool was spawned with; an absent operator
+    /// entry means "no opinion".
     fn publish_conn_budgets(&mut self) -> HashMap<ServerId, u16> {
         let mut out: HashMap<ServerId, u16> = self.cluster_budgets.clone();
         for (id, want) in &self.user_conn_caps {

@@ -3088,20 +3088,19 @@ async fn put_config(
     let mut conn_capped: Vec<String> = Vec::new();
     if live.contains(&"connections") {
         let caps: std::collections::HashMap<nzbd_types::ServerId, u16> = new_cfg
-            .servers
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (nzbd_types::ServerId(i as u32), s.connections))
+            .server_defs()
+            .into_iter()
+            .map(|s| (s.id, s.max_connections))
             .collect();
         if let Ok(applied) = st.engine.set_server_connection_caps(caps).await {
-            for (i, s) in new_cfg.servers.iter().enumerate() {
-                let got = applied.get(&nzbd_types::ServerId(i as u32)).copied();
-                if got.is_some_and(|g| g < s.connections) {
+            for s in new_cfg.server_defs() {
+                let got = applied.get(&s.id).copied();
+                if got.is_some_and(|g| g < s.max_connections) {
                     conn_capped.push(format!(
                         "{}: using {} of {} until restart",
                         if s.name.is_empty() { &s.host } else { &s.name },
                         got.unwrap_or(0),
-                        s.connections
+                        s.max_connections
                     ));
                 }
             }
@@ -6234,6 +6233,87 @@ mod tests {
         assert_eq!(persisted, cfg);
         let reloaded = body_json(app.oneshot(get()).await.unwrap()).await;
         assert_eq!(reloaded["config"]["torrent"], json!(cfg.torrent));
+        engine.shutdown().await;
+    }
+
+    /// Lowering a server's connection count applies live and to that server:
+    /// downloads keep running on it.
+    #[tokio::test]
+    async fn saving_a_connection_count_keeps_the_server_downloading() {
+        let post = nzbd_nserv::build_post("after", &[("after.bin", vec![7_u8; 20_000])], 5_000);
+        let ns = nzbd_nserv::NservBuilder::new()
+            .with_post(&post)
+            .start()
+            .await
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("nzbd.toml");
+        let mut cfg = nzbd_config::Config::default();
+        cfg.paths.main_dir = tmp.path().join("data");
+        cfg.servers = vec![nzbd_config::ServerConfig {
+            name: "main".into(),
+            host: "127.0.0.1".into(),
+            port: ns.port(),
+            tls: false,
+            connections: 4,
+            ..Default::default()
+        }];
+        std::fs::write(&path, nzbd_config::to_toml(&cfg).unwrap()).unwrap();
+        std::fs::create_dir_all(tmp.path().join("dest")).unwrap();
+        let engine = nzbd_engine::Engine::spawn(nzbd_engine::EngineConfig::single_node(
+            cfg.server_defs(),
+            tmp.path().join("state"),
+            tmp.path().join("dest"),
+            nzbd_engine::Tuning::default(),
+            None,
+        ))
+        .await
+        .unwrap();
+        let app = router_with(ApiState {
+            engine: engine.clone(),
+            torrent: None,
+            history: None,
+            log: None,
+            setup: Some(Arc::new(SetupHandle::for_running(
+                Some(path),
+                "127.0.0.1:0".into(),
+                cfg.clone(),
+            ))),
+            clients: None,
+            shutdown: None,
+            pp_stats: None,
+            pp_manager: None,
+            events: None,
+        });
+        cfg.servers[0].connections = 2;
+        let response = app
+            .oneshot(
+                axum::http::Request::put("/api/v1/config")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(serde_json::to_string(&cfg).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let saved = body_json(response).await;
+        assert!(saved["applied_live"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("connections")));
+
+        engine
+            .add_nzb("after", post.nzb.as_bytes(), None, 0)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while ns.total_hits() < 4 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the server must keep downloading after its count is saved");
+        assert!(ns.max_concurrent_connections() <= 2);
         engine.shutdown().await;
     }
 

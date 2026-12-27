@@ -864,11 +864,17 @@ and a post-import answer cannot disagree. Nothing is queued and nothing is
 written.
 
 **Bounded.** One deadline (90 s) covers the NZB fetch, waiting for a slot and
-the article reads. At most two probes run at once, each with one connection
-per server in tier order, so a burst of search results adds at most two
-connections per server beside the download pool. A server that fails to
-connect, log in or answer is skipped for the rest of that probe, so a dead
-primary costs one connection timeout and never a refused login per article.
+the article reads. At most two probes run at once, each reading one article
+at a time in server tier order. They read over the download pool's own
+connections, between batches and ahead of queued articles, so a probe works
+while downloads use every connection the provider allows and never adds one.
+Only a server this node holds no connection allowance for (a cluster member
+that is not downloading), or one whose saved address or login differs from
+the running one until a restart, is read over a connection of the probe's own. A
+server that fails to connect, log in or answer is skipped for the rest of
+that probe, so a dead primary costs one connection timeout and never a
+refused login per article; the `detail` of the answer names each such server
+and what it said.
 The capability is advertised as `release-probe-v1` in `/api/v1/status`, and
 the UI's Probes tab lists recent probes (without their URLs, which carry
 indexer API keys; names are clipped to 300 characters).

@@ -1,5 +1,23 @@
 # nzbd — Project Status
 
+## Release probes read through the download pool — 2026-12-27 (no version bump)
+
+Curator's pre-flight probes failed whenever anything was downloading, with
+"no news server answered". Each probe opened a connection of its own beside
+the pool, which already holds every connection the account allows (30 of 30
+on the live node), so the provider refused it. Curator then could not measure
+Dolby Vision releases and declined them as upgrades over HDR10. On the live
+node 31 of the 80 probes since the last restart failed this way.
+
+A probe now queues its few articles on the pool, and the server's connection
+tasks read them between batches, ahead of queued work. The refusal also names
+the server and its actual error instead of a generic list of causes.
+
+Also fixed: saving a server's connection count in Settings numbered servers
+from 0 while the engine numbers them from 1. With one server that parked every
+download connection until a restart; with several, each took its neighbour's
+count and the last one stopped.
+
 ## Marquee — a selectable layout and palette — 2026-12-06 (no version bump)
 
 **Status:** PR #373, adversarially reviewed and corrected; it merges when

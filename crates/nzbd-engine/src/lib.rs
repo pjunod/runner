@@ -35,6 +35,7 @@ mod imports;
 pub mod lifecycle;
 pub use lifecycle::frozen_lifecycle_timing;
 mod owner;
+mod peek;
 mod pool;
 mod recovery;
 mod space_probe;
@@ -620,6 +621,8 @@ impl Engine {
                 .sum(),
         ));
 
+        let peeks = Arc::new(peek::PeekPool::new(&servers, budget_rx.clone()));
+
         // TLS configs once per server.
         let mut tls_by_server: Vec<Option<TlsClientConfig>> = Vec::new();
         for s in servers.iter() {
@@ -784,6 +787,7 @@ impl Engine {
                     epoch: epoch_rx.clone(),
                     budgets: budget_rx.clone(),
                     budget_tracker: budget_tracker.clone(),
+                    peeks: peeks.queue(server.id),
                     limiter: limiter.clone(),
                     meter: meter.clone(),
                     cancel: cancel.clone(),
@@ -811,6 +815,7 @@ impl Engine {
             tracker,
             backend_adapter: Arc::new(std::sync::Mutex::new(Some(backend_adapter))),
             budget_tracker,
+            peeks,
             url_fetches: Arc::new(Mutex::new(HashSet::new())),
             url_fetch_wakeup: Arc::new(tokio::sync::Notify::new()),
             url_retry_kicks: Default::default(),
@@ -929,6 +934,7 @@ pub struct EngineHandle {
     tracker: TaskTracker,
     backend_adapter: Arc<std::sync::Mutex<Option<backend::BackendAdapterPort>>>,
     budget_tracker: Arc<pool::BudgetTracker>,
+    peeks: Arc<peek::PeekPool>,
     url_fetches: Arc<Mutex<HashSet<JobId>>>,
     url_fetch_wakeup: Arc<tokio::sync::Notify>,
     url_retry_kicks: Arc<UrlRetryKicks>,
@@ -3070,6 +3076,11 @@ impl EngineHandle {
     pub async fn fold_job_journals(&self, job: JobId) -> Result<(), EngineError> {
         self.roundtrip_unit(|reply| QueueCommand::FoldJobJournals { job, reply })
             .await
+    }
+
+    /// The download connections, for a release probe to read through.
+    pub fn article_pool(&self) -> Arc<dyn nzbd_probe::fetch::ArticlePool> {
+        self.peeks.clone()
     }
 
     pub async fn set_server_budgets(

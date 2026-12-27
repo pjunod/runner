@@ -12,11 +12,13 @@ pub mod fetch;
 pub mod pick;
 pub mod rar;
 
+use std::sync::Arc;
+
 use nzbd_nzb::ParsedFile;
 use nzbd_types::ServerDef;
 use serde::Serialize;
 
-use fetch::{Article, Fetcher};
+use fetch::{Article, ArticlePool, Fetcher};
 use rar::Volume;
 
 /// The most a caller may ask for. A UHD keyframe and its RPU are well inside
@@ -81,8 +83,14 @@ fn unavailable(reason: Reason, detail: impl Into<String>) -> Outcome {
     }
 }
 
-/// Probe a release: the NZB document and the servers to read it from.
-pub async fn probe(nzb: &[u8], servers: Vec<ServerDef>, max_bytes: usize) -> Outcome {
+/// Probe a release: the NZB document, the servers to read it from, and the
+/// download pool whose connections to them it should use.
+pub async fn probe(
+    nzb: &[u8],
+    servers: Vec<ServerDef>,
+    pool: Option<Arc<dyn ArticlePool>>,
+    max_bytes: usize,
+) -> Outcome {
     let max_bytes = max_bytes.clamp(1, MAX_BYTES);
     let parsed = match nzbd_nzb::parse(nzb) {
         Ok(p) => p,
@@ -95,7 +103,7 @@ pub async fn probe(nzb: &[u8], servers: Vec<ServerDef>, max_bytes: usize) -> Out
             "the release holds only par2 and companion files",
         );
     }
-    let mut fetcher = Fetcher::new(servers);
+    let mut fetcher = Fetcher::new(servers, pool);
     if !fetcher.has_servers() {
         return unavailable(Reason::Unreadable, "no news servers are configured");
     }
@@ -120,7 +128,7 @@ async fn probe_files(
             if r.unreachable {
                 return unavailable(
                     Reason::Unreadable,
-                    "no news server answered (connection, login or timeout)",
+                    format!("no news server answered ({})", fetcher.failures()),
                 );
             }
             if r.missing > 0 && !skipped_later_volume {
@@ -188,7 +196,7 @@ async fn probe_files(
                     if r.unreachable {
                         return unavailable(
                             Reason::Unreadable,
-                            "no news server answered (connection, login or timeout)",
+                            format!("no news server answered ({})", fetcher.failures()),
                         );
                     }
                     return unavailable(
