@@ -250,6 +250,30 @@ impl Drop for RelocationLease<'_> {
             .remove(&self.id);
     }
 }
+/// Committed deletions whose artifact row or relocation journal has not caught
+/// up. The unary `+` keeps both subqueries on `operations_artifact`: the planner
+/// otherwise takes `operations_kind` and parses every relocation ever made once
+/// per deletion, under the database lock, for every root at startup.
+pub(super) const DELETED_RECONCILIATION_QUERY: &str = "SELECT DISTINCT a.data,d.data FROM artifacts a
+    JOIN operations d ON d.artifact=a.id
+    WHERE d.state='succeeded' AND json_extract(d.data,'$.kind')='delete'
+    AND (
+        json_extract(json_extract(d.data,'$.request'),'$[4]')=json_extract(a.data,'$.generation')
+        OR (json_array_length(json_extract(d.data,'$.request'))=4 AND EXISTS (
+            SELECT 1 FROM operations proof WHERE proof.artifact=a.id
+            AND proof.state IN ('running','review')
+            AND COALESCE(json_extract(proof.data,'$.error'),'') NOT LIKE 'unsupported publication requires review:%'
+            AND +json_extract(proof.data,'$.kind')='relocate'
+            AND json_extract(proof.data,'$.created_at') < json_extract(d.data,'$.created_at')
+            AND json_extract(json_extract(proof.data,'$.request'),'$.source.generation')=json_extract(a.data,'$.generation')
+        ))
+    )
+    AND (a.state!='deleted' OR EXISTS (
+        SELECT 1 FROM operations m WHERE m.artifact=a.id
+        AND m.state NOT IN ('succeeded','cancelled')
+        AND +json_extract(m.data,'$.kind')='relocate'
+    ))";
+
 impl Inventory {
     /// Metadata-only proof of a committed path transition in this storage
     /// inventory. Callers must match their storage instance to `installation`;
@@ -549,25 +573,7 @@ impl Inventory {
             // A permanently unsupported move never executed publication;
             // changing it from retry to review must not turn it into legacy
             // generation evidence for an unrelated four-field delete journal.
-            let mut stmt = tx.prepare("SELECT DISTINCT a.data,d.data FROM artifacts a
-                JOIN operations d ON d.artifact=a.id
-                WHERE d.state='succeeded' AND json_extract(d.data,'$.kind')='delete'
-                AND (
-                    json_extract(json_extract(d.data,'$.request'),'$[4]')=json_extract(a.data,'$.generation')
-                    OR (json_array_length(json_extract(d.data,'$.request'))=4 AND EXISTS (
-                        SELECT 1 FROM operations proof WHERE proof.artifact=a.id
-                        AND proof.state IN ('running','review')
-                        AND COALESCE(json_extract(proof.data,'$.error'),'') NOT LIKE 'unsupported publication requires review:%'
-                        AND json_extract(proof.data,'$.kind')='relocate'
-                        AND json_extract(proof.data,'$.created_at') < json_extract(d.data,'$.created_at')
-                        AND json_extract(json_extract(proof.data,'$.request'),'$.source.generation')=json_extract(a.data,'$.generation')
-                    ))
-                )
-                AND (a.state!='deleted' OR EXISTS (
-                    SELECT 1 FROM operations m WHERE m.artifact=a.id
-                    AND m.state NOT IN ('succeeded','cancelled')
-                    AND json_extract(m.data,'$.kind')='relocate'
-                ))")?;
+            let mut stmt = tx.prepare(DELETED_RECONCILIATION_QUERY)?;
             let rows =
                 stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?

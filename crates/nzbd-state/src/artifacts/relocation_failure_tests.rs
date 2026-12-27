@@ -1,4 +1,4 @@
-use super::relocation::FAULTS;
+use super::relocation::{DELETED_RECONCILIATION_QUERY, FAULTS};
 use super::*;
 fn fixture() -> (tempfile::TempDir, Inventory, PathBuf, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
@@ -472,4 +472,26 @@ fn a_hardlink_cleanup_blocked_on_a_vanished_publication_completes() {
     let operation = inventory.operation(&relocation.operation_id).unwrap();
     let movement: serde_json::Value = serde_json::from_str(&operation.request).unwrap();
     assert_eq!(movement["cleanup_done"], true, "{}", movement["cleanup"]);
+}
+
+/// Startup runs this once per root under the database lock. Through the kind
+/// index each deletion walked every relocation: 45 s a root on a live node.
+#[test]
+fn deletion_reconciliation_looks_up_journals_by_artifact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let inventory = Inventory::open(tmp.path()).unwrap();
+    let db = inventory.db.lock().unwrap();
+    let plan = db
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {DELETED_RECONCILIATION_QUERY}"
+        ))
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    for journal in ["proof", "m"] {
+        let lookup = format!("SEARCH {journal} USING INDEX operations_artifact (artifact=?)");
+        assert!(plan.contains(&lookup), "{journal}: {plan:?}");
+    }
 }
