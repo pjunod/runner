@@ -8,6 +8,7 @@
 
 use crate::failover::AttemptOutcome;
 use crate::owner::{EngineMsg, Lease};
+use crate::peek::{self, PeekQueue};
 use crate::rate::{RateLimiter, SpeedMeter};
 use crate::writer::WriteCmd;
 use nzbd_nntp::transport::{NntpConnection, TerminatorScanner, TlsClientConfig, TransportError};
@@ -81,6 +82,8 @@ pub(crate) struct ConnCtx {
     pub epoch: watch::Receiver<u64>,
     pub budgets: watch::Receiver<BudgetEnvelope>,
     pub budget_tracker: Arc<BudgetTracker>,
+    /// Articles release probes want from this server, read between batches.
+    pub peeks: Arc<PeekQueue>,
     pub limiter: Arc<RateLimiter>,
     pub meter: Arc<SpeedMeter>,
     pub cancel: CancellationToken,
@@ -147,6 +150,7 @@ pub(crate) async fn connection_task(mut ctx: ConnCtx) {
         let budget = ctx.budgets.borrow_and_update().clone();
         let allowance = budget.allowances.get(&ctx.server.id).copied().unwrap_or(0);
         if ctx.conn_index >= allowance {
+            ctx.peeks.hand_on();
             if let Some(c) = conn.take() {
                 c.quit().await;
             }
@@ -163,6 +167,13 @@ pub(crate) async fn connection_task(mut ctx: ConnCtx) {
         // the batch ends, so a shrink cannot be mistaken for a drained socket.
         ctx.budget_tracker
             .acknowledge(budget.generation, ctx.server.id, ctx.conn_index);
+        if let Some(peek) = ctx.peeks.pop() {
+            conn = tokio::select! {
+                _ = ctx.cancel.cancelled() => break,
+                c = peek::serve(conn.take(), peek, &ctx) => c,
+            };
+            continue;
+        }
         // Mark the epoch seen *before* asking, so a bump that races the
         // request still wakes us.
         ctx.epoch.borrow_and_update();
@@ -192,6 +203,7 @@ pub(crate) async fn connection_task(mut ctx: ConnCtx) {
                 changed = ctx.epoch.changed() => {
                     if changed.is_err() { break }
                 }
+                _ = ctx.peeks.arrived() => {}
                 _ = idle, if conn.is_some() => {
                     if let Some(c) = conn.take() {
                         c.quit().await; // retire the idle connection
@@ -200,6 +212,7 @@ pub(crate) async fn connection_task(mut ctx: ConnCtx) {
                     tokio::select! {
                         _ = ctx.cancel.cancelled() => break,
                         changed = ctx.epoch.changed() => if changed.is_err() { break },
+                        _ = ctx.peeks.arrived() => {}
                     }
                 }
             }
@@ -267,7 +280,7 @@ pub(crate) async fn connection_task(mut ctx: ConnCtx) {
     }
 }
 
-async fn connect_and_auth(ctx: &ConnCtx) -> Result<NntpConnection, TransportError> {
+pub(crate) async fn connect_and_auth(ctx: &ConnCtx) -> Result<NntpConnection, TransportError> {
     let (mut conn, _greeting) = NntpConnection::connect(
         &ctx.server,
         ctx.tls.clone(),
@@ -538,6 +551,7 @@ mod adaptive_tests {
                 epoch,
                 budgets,
                 budget_tracker: Arc::new(BudgetTracker::new(1)),
+                peeks: Arc::default(),
                 limiter: Arc::new(RateLimiter::new(None)),
                 meter: Arc::new(SpeedMeter::new()),
                 cancel,

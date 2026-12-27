@@ -2936,3 +2936,109 @@ async fn a_persisted_hold_reloads_held_and_recovers_and_a_050_snapshot_loads_hel
     assert_eq!(job.status, JobStatus::Paused);
     engine.shutdown().await;
 }
+
+/// The provider allows exactly the connections the pool is configured for, and
+/// a download is using every one of them. A probe must still read its head,
+/// and never through an extra connection.
+#[tokio::test]
+async fn a_probe_reads_through_the_pool_while_a_download_holds_every_connection() {
+    let download = build_post("busy", &[("busy.bin", prng_bytes(5, 300_000))], 5_000);
+    let mut media = vec![0x1a, 0x45, 0xdf, 0xa3];
+    media.extend(prng_bytes(6, 60_000));
+    let wanted = build_post("wanted", &[("wanted.mkv", media.clone())], 20_000);
+    let mut ns = NservBuilder::new()
+        .with_post(&download)
+        .with_post(&wanted)
+        .connection_limit(2);
+    for article in download.files.iter().flat_map(|f| &f.articles) {
+        ns = ns.behavior(
+            &article.message_id,
+            Behavior::Delay(Duration::from_millis(60)),
+        );
+    }
+    let ns = ns.start().await.unwrap();
+    let server = server_def(1, ns.port(), 0, 2, 2);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = spawn_engine(tmp.path(), vec![server.clone()]).await;
+    let mut rx = engine.subscribe();
+    let job = engine
+        .add_nzb("busy", download.nzb.as_bytes(), None, 0)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while ns.total_hits() < 4 || ns.max_concurrent_connections() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the download fills the pool");
+
+    // What a probe outside the pool runs into, with the provider's own words.
+    match nzbd_probe::probe(wanted.nzb.as_bytes(), vec![server.clone()], None, 50_000).await {
+        nzbd_probe::Outcome::Unavailable { detail, .. } => {
+            assert!(detail.contains("too many connections"), "{detail}")
+        }
+        nzbd_probe::Outcome::Head(_) => panic!("the provider accepted a third connection"),
+    }
+    let opened = ns.total_connections();
+
+    let outcome = nzbd_probe::probe(
+        wanted.nzb.as_bytes(),
+        vec![server],
+        Some(engine.article_pool()),
+        50_000,
+    )
+    .await;
+    assert!(
+        engine.snapshot().jobs.iter().any(|j| j.id == job),
+        "the download must still be running, or this proves nothing"
+    );
+    match outcome {
+        nzbd_probe::Outcome::Head(h) => assert_eq!(h.bytes, media[..50_000]),
+        nzbd_probe::Outcome::Unavailable { reason, detail } => panic!("{reason:?}: {detail}"),
+    }
+    assert_eq!(ns.total_connections(), opened, "no connection of its own");
+    assert_eq!(
+        wait_finished(&mut rx, job, 30).await.0,
+        JobStatus::Completed
+    );
+    engine.shutdown().await;
+}
+
+/// An idle pool has no open sockets: a probe wakes a parked connection task.
+/// A missing article is the server's answer, not a failure to reach it.
+#[tokio::test]
+async fn a_probe_wakes_an_idle_pool_and_reports_missing_articles() {
+    let mut media = vec![0x1a, 0x45, 0xdf, 0xa3];
+    media.extend(prng_bytes(6, 60_000));
+    let post = build_post("idle", &[("idle.mkv", media.clone())], 20_000);
+    let gone = build_post("gone", &[("gone.mkv", media.clone())], 20_000);
+    let ns = NservBuilder::new()
+        .with_post(&post)
+        .connection_limit(1)
+        .start()
+        .await
+        .unwrap();
+    let server = server_def(1, ns.port(), 0, 1, 1);
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = spawn_engine(tmp.path(), vec![server.clone()]).await;
+    let probe = |nzb: String| {
+        let (pool, server) = (engine.article_pool(), server.clone());
+        async move { nzbd_probe::probe(nzb.as_bytes(), vec![server], Some(pool), 50_000).await }
+    };
+    let (a, b) = tokio::join!(probe(post.nzb.clone()), probe(gone.nzb.clone()));
+    match a {
+        nzbd_probe::Outcome::Head(h) => assert_eq!(h.bytes, media[..50_000]),
+        nzbd_probe::Outcome::Unavailable { reason, detail } => panic!("{reason:?}: {detail}"),
+    }
+    assert!(matches!(
+        b,
+        nzbd_probe::Outcome::Unavailable {
+            reason: nzbd_probe::Reason::MissingArticles,
+            ..
+        }
+    ));
+    assert_eq!(ns.max_concurrent_connections(), 1);
+    engine.shutdown().await;
+}

@@ -286,6 +286,10 @@ async fn engine_shutdown_drains_real_writer_acknowledgement_behind_full_result_c
         tracker: tracker.clone(),
         backend_adapter: Arc::new(std::sync::Mutex::new(Some(adapter))),
         budget_tracker: Arc::new(crate::pool::BudgetTracker::new(0)),
+        peeks: Arc::new(crate::peek::PeekPool::new(
+            &[],
+            watch::channel(Default::default()).1,
+        )),
         url_fetches: Arc::new(std::sync::Mutex::new(HashSet::new())),
         url_fetch_wakeup: Default::default(),
         url_retry_kicks: Default::default(),
@@ -5789,6 +5793,10 @@ async fn public_delete_cancels_pending_verification_and_retains_payload() {
         tracker: tracker.clone(),
         backend_adapter: Arc::new(std::sync::Mutex::new(Some(adapter))),
         budget_tracker: Arc::new(crate::pool::BudgetTracker::new(0)),
+        peeks: Arc::new(crate::peek::PeekPool::new(
+            &[],
+            watch::channel(Default::default()).1,
+        )),
         url_fetches: Arc::new(std::sync::Mutex::new(HashSet::new())),
         url_fetch_wakeup: Default::default(),
         url_retry_kicks: Default::default(),
@@ -5893,6 +5901,10 @@ async fn automatic_hold_recovery_bounds_each_pass_and_rotates_all_due_jobs() {
         tracker: tracker.clone(),
         backend_adapter: Arc::new(std::sync::Mutex::new(Some(adapter))),
         budget_tracker: Arc::new(crate::pool::BudgetTracker::new(0)),
+        peeks: Arc::new(crate::peek::PeekPool::new(
+            &[],
+            watch::channel(Default::default()).1,
+        )),
         url_fetches: Arc::new(std::sync::Mutex::new(HashSet::new())),
         url_fetch_wakeup: Default::default(),
         url_retry_kicks: Default::default(),
@@ -8439,6 +8451,10 @@ fn url_dispatch_test_handle(
         tracker: owner.tracker.clone(),
         backend_adapter: Arc::new(std::sync::Mutex::new(Some(adapter))),
         budget_tracker: Arc::new(crate::pool::BudgetTracker::new(0)),
+        peeks: Arc::new(crate::peek::PeekPool::new(
+            &[],
+            watch::channel(Default::default()).1,
+        )),
         url_fetches: Default::default(),
         url_fetch_wakeup: Default::default(),
         url_retry_kicks: Default::default(),
