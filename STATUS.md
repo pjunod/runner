@@ -1,5 +1,18 @@
 # nzbd — Project Status
 
+## Startup no longer holds the artifact database for minutes — 2026-12-27 (no version bump)
+
+On the live node every restart left the queue unavailable for two to three
+and a half minutes. Startup reconciliation looks for committed deletions whose
+rows never caught up, once per storage root, under the artifact database lock.
+SQLite resolved its relocation lookups through the kind index, so each of
+2,908 deletions parsed all 3,064 relocations: 45 seconds per root, six roots,
+no rows found. The engine loop needs the same lock for its first save and
+waited (one save took 151 seconds).
+
+The lookups now use the per-artifact index. The same query on the same data
+takes 0.1 seconds. A test pins the query plan.
+
 ## Release probes read through the download pool — 2026-12-27 (no version bump)
 
 Curator's pre-flight probes failed whenever anything was downloading, with
