@@ -4081,9 +4081,13 @@ async fn process_job_ctx_from_inner(
     if from.includes(RestartPoint::Cleanup) {
         let control = crate::attempt::current().expect("processing control");
         let scan_dir = dir.clone();
-        let sets = control
+        let mut sets = control
             .blocking(move |_| par2::load_sets(&scan_dir))
             .await?;
+        if from.includes(RestartPoint::Verify) && sets.is_empty() && !partials.is_empty() {
+            stages.enter(PostStage::ParVerify).await?;
+            sets = fetch_first_par_set(engine, cfg, job_id, &dir).await?;
+        }
         for set in sets {
             par2_names.extend(set.files.iter().filter_map(|f| {
                 set.root
@@ -7322,6 +7326,53 @@ fn select_scripts(found: Vec<PathBuf>, extensions: &[String]) -> Vec<PathBuf> {
                 .any(|e| e.eq_ignore_ascii_case(&file) || e.eq_ignore_ascii_case(&stem))
         })
         .collect()
+}
+
+/// Damaged payload and no PAR set on disk: the job's index is still delayed.
+/// Some posts name it like a volume (`name.vol-01.par2`), and an index can
+/// itself be missing. Every PAR2 file describes its set, so fetch delayed files
+/// until one loads; repair then prices and fetches the blocks it needs.
+async fn fetch_first_par_set(
+    engine: &EngineHandle,
+    cfg: &PostConfig,
+    job_id: JobId,
+    dir: &Path,
+) -> Result<Vec<par2::Par2Set>, PostError> {
+    let control = crate::attempt::current().expect("processing control");
+    let mut budget = cfg.par_fetch_timeout;
+    loop {
+        control.checkpoint().map_err(PostError::Io)?;
+        let freed = engine
+            .unpause_par_blocks(job_id, 1, None)
+            .await
+            .unwrap_or(0);
+        if freed == 0 {
+            return Ok(Vec::new());
+        }
+        let waiting = tokio::time::Instant::now();
+        if !wait_par_files(engine, job_id, budget).await {
+            tracing::warn!(
+                job = job_id.0,
+                "no delayed PAR2 file arrived within the fetch budget"
+            );
+            return Ok(Vec::new());
+        }
+        budget = budget.saturating_sub(waiting.elapsed());
+        let root = dir.to_path_buf();
+        let (sets, rejected) = control
+            .blocking(move |_| par2::load_recovery_sets(&root))
+            .await?;
+        if !sets.is_empty() {
+            tracing::info!(
+                job = job_id.0,
+                "fetched a delayed PAR2 file to start repair"
+            );
+            return Ok(sets);
+        }
+        if !rejected.is_empty() {
+            tracing::warn!(job = job_id.0, rejected = %rejected.join("; "), "delayed PAR2 file rejected");
+        }
+    }
 }
 
 /// Preserve isolated repair while fetching delayed recovery blocks for this set.
@@ -11398,6 +11449,177 @@ mod decision_tests {
                 Some((2, 3))
             );
         }
+        engine.shutdown().await;
+    }
+    /// `name.vol-01.par2` is an index, but admission delays it as a volume, so
+    /// a damaged job reaches repair with no PAR set on disk.
+    #[tokio::test]
+    async fn damaged_job_fetches_a_delayed_index_named_like_a_volume() {
+        use nzbd_types::{FileEntry, FileId, Segment, SegmentState};
+        if std::process::Command::new("par2")
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            assert!(std::env::var_os("NZBD_REQUIRE_TOOLS").is_none());
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("processing");
+        std::fs::create_dir(&root).unwrap();
+        let engine = nzbd_engine::Engine::spawn(nzbd_engine::EngineConfig::single_node(
+            vec![],
+            temp.path().join("state"),
+            root.clone(),
+            Default::default(),
+            None,
+        ))
+        .await
+        .unwrap();
+        let dir = root.join("job");
+        engine.artifacts().allocate(402, &root, &dir).unwrap();
+        let bytes: Vec<_> = (0..60000).map(|n| ((n * 11) % 251) as u8).collect();
+        std::fs::write(dir.join("payload.bin"), &bytes).unwrap();
+        assert!(std::process::Command::new("par2")
+            .current_dir(&dir)
+            .args([
+                "create",
+                "-q",
+                "-s8192",
+                "-c4",
+                "-n2",
+                "s.par2",
+                "payload.bin"
+            ])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+        std::fs::remove_file(dir.join("payload.bin")).unwrap();
+        // The server holds every PAR2 file; none is on disk yet.
+        let mut stored: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|e| e == "par2"))
+            .map(|path| {
+                let data = std::fs::read(&path).unwrap();
+                std::fs::remove_file(path).unwrap();
+                data
+            })
+            .collect();
+        stored.sort_by_key(Vec::len);
+        assert_eq!(stored.len(), 3);
+        let stored: Vec<_> = stored
+            .into_iter()
+            .enumerate()
+            .map(|(i, data)| (format!("s.vol-{:02}.par2", i + 1), data))
+            .collect();
+        let mut partial = bytes.clone();
+        partial[8192..16384].fill(0);
+        std::fs::write(dir.join(".runner-file-1.part"), &partial).unwrap();
+        let file = |id: u32, name: &str, size: usize, par: bool| FileEntry {
+            id: FileId(id),
+            subject: name.into(),
+            filename: name.into(),
+            filename_confirmed: true,
+            is_par2: par,
+            paused: par,
+            groups: vec![],
+            date: None,
+            segments: vec![Segment {
+                message_id: format!("{id}@fixture").into_boxed_str(),
+                number: 1,
+                size: size as u32,
+                state: if par {
+                    SegmentState::Pending
+                } else {
+                    SegmentState::Failed
+                },
+            }],
+            crc32: None,
+            finalized: false,
+        };
+        let mut files = vec![file(1, "obfuscated.bin", bytes.len(), false)];
+        files.extend(
+            stored
+                .iter()
+                .enumerate()
+                .map(|(i, (name, data))| file(10 + i as u32, name, data.len(), true)),
+        );
+        let mut request = job(files, vec![]);
+        request.id = JobId(402);
+        request.name = "job".into();
+        request.dir_name = "job".into();
+        request.status = JobStatus::Completed;
+        request
+            .params
+            .push(("*File:repair:1".into(), bytes.len().to_string()));
+        engine
+            .import_fixture_job(request, false, false)
+            .await
+            .unwrap();
+        let admission = engine
+            .begin_post_admission(JobId(402))
+            .await
+            .unwrap()
+            .unwrap();
+        let scoped = engine.for_post_admission(&admission);
+        let (server, served_dir) = (scoped.clone(), dir.clone());
+        let feeder = tokio::spawn(async move {
+            loop {
+                if let Ok(Some(mut job)) = server.export_job(JobId(402)).await {
+                    let mut served = false;
+                    for entry in job.files.iter_mut().filter(|f| f.is_par2 && !f.paused) {
+                        if entry.finalized {
+                            continue;
+                        }
+                        let (_, data) = stored.iter().find(|(n, _)| *n == entry.filename).unwrap();
+                        std::fs::write(served_dir.join(&entry.filename), data).unwrap();
+                        entry.finalized = true;
+                        entry.segments[0].state = SegmentState::Done {
+                            offset: 0,
+                            len: data.len() as u32,
+                            crc: crc32fast::hash(data),
+                        };
+                        served = true;
+                    }
+                    if served {
+                        let _ = server.import_fixture_job(job, false, false).await;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let history = Arc::new(
+            HistoryDb::open(&temp.path().join("history.sqlite"), Some(temp.path())).unwrap(),
+        );
+        let cfg = PostConfig {
+            unpack: false,
+            cleanup: false,
+            deobfuscate_final: false,
+            failure_action: FailureAction::None,
+            par_fetch_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            super::process_job_ctx(
+                &scoped,
+                &cfg,
+                &history,
+                &root,
+                JobId(402),
+                &PpCtx::default(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        feeder.abort();
+        assert_eq!(result, PpFinal::Success);
+        assert_eq!(std::fs::read(dir.join("payload.bin")).unwrap(), bytes);
+        engine.end_post_admission(admission).await.unwrap();
         engine.shutdown().await;
     }
     #[tokio::test]

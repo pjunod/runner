@@ -1,5 +1,15 @@
 # nzbd — Project Status
 
+## Repair starts when the PAR2 index is named like a volume — 2026-12-28 (no version bump)
+
+A release with one missing article out of 115,600 failed as beyond repair
+without requesting any recovery data. Its index is named `….vol-01.par2`.
+Admission delays every `.vol` file until repair asks for it, but repair only
+asks once it has loaded a PAR set, and there was no set on disk.
+
+A damaged job with no PAR set on disk now fetches its delayed PAR2 files,
+smallest first when unmarked, until one loads. Undamaged jobs still fetch none.
+
 ## Repair of a large release can fetch its recovery files — 2026-12-27 (no version bump)
 
 An 83 GB release with one missing article out of 107,000 failed as beyond
