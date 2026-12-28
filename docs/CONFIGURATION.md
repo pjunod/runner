@@ -410,7 +410,8 @@ failed_dir = "/data/usenet/failed"   # where "park" puts them; defaults to
                             # category tree
 tool_timeout_secs = 3600
 script_timeout_secs = 3600
-par_fetch_timeout_secs = 600   # wait for delayed par files during repair
+par_fetch_timeout_secs = 600   # wait for delayed par files during repair;
+                               # verification time does not count
 hold_deadline_secs = 86400     # how long an environmental hold (storage down,
                                # disk full, quota, missing tool, mount gone…)
                                # may last before the job fails `hold_expired`

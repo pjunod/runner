@@ -1,5 +1,15 @@
 # nzbd — Project Status
 
+## Repair of a large release can fetch its recovery files — 2026-12-27 (no version bump)
+
+An 83 GB release with one missing article out of 107,000 failed as beyond
+repair and was deleted, with all 4 GB of its recovery files never requested.
+`par_fetch_timeout_secs` (600) started before the payload was matched and
+verified, which took 69 minutes, so it had expired before the first fetch.
+
+Only the wait for recovery files spends that budget now. The delayed-volume
+test makes its first verification outlast the budget.
+
 ## Startup no longer holds the artifact database for minutes — 2026-12-27 (no version bump)
 
 On the live node every restart left the queue unavailable for two to three

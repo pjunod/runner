@@ -7363,7 +7363,10 @@ async fn repair_isolated_loop(
         );
         return Ok(true);
     };
-    let deadline = tokio::time::Instant::now() + cfg.par_fetch_timeout;
+    // Only waiting for recovery downloads spends this. Matching and verifying
+    // tens of gigabytes takes longer than the whole budget, so a clock that
+    // runs through them expires before the first fetch.
+    let mut fetch_budget = cfg.par_fetch_timeout;
     #[cfg(test)]
     let (mut verified_calls, mut fetched_batches) = (0, 0);
     let mut verify_required = true;
@@ -7450,10 +7453,6 @@ async fn repair_isolated_loop(
                 return Ok(true);
             }
         }
-        if tokio::time::Instant::now() >= deadline {
-            last_reason = "recovery fetch deadline exhausted".into();
-            break;
-        }
         control
             .phase(nzbd_engine::RepairPhase::FetchingRecovery, 0)
             .await;
@@ -7464,10 +7463,15 @@ async fn repair_isolated_loop(
             .unpause_par_blocks(job_id, needed, Some(session.set.slice_size))
             .await
             .unwrap_or(0);
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if freed == 0 || !wait_par_files(engine, job_id, remaining).await {
+        if freed == 0 {
             break;
         }
+        let waiting = tokio::time::Instant::now();
+        if !wait_par_files(engine, job_id, fetch_budget).await {
+            last_reason = "recovery files did not arrive within the fetch budget".into();
+            break;
+        }
+        fetch_budget = fetch_budget.saturating_sub(waiting.elapsed());
         #[cfg(test)]
         {
             fetched_batches += 1;
@@ -11308,7 +11312,7 @@ mod decision_tests {
         engine.import_fixture_job(job, false, false).await.unwrap();
         let count = temp.path().join("verifications");
         let fake = temp.path().join("par-tool.sh");
-        std::fs::write(&fake,format!("#!/bin/sh\necho x >> '{}'\necho 'Repair is not possible.'\necho 'You need 1 more recovery blocks to be able to repair.'\nexit 2\n",count.display())).unwrap();
+        std::fs::write(&fake,format!("#!/bin/sh\n[ -s '{0}' ] || sleep 3\necho x >> '{0}'\necho 'Repair is not possible.'\necho 'You need 1 more recovery blocks to be able to repair.'\nexit 2\n",count.display())).unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let admission = engine
             .begin_post_admission(JobId(401))
@@ -11362,11 +11366,13 @@ mod decision_tests {
             cleanup: false,
             deobfuscate_final: false,
             failure_action: FailureAction::None,
-            par_fetch_timeout: Duration::from_secs(5),
+            // The first verification alone outlasts this: only waiting for
+            // recovery files may spend it.
+            par_fetch_timeout: Duration::from_secs(3),
             ..Default::default()
         };
         let result = tokio::time::timeout(
-            Duration::from_secs(8),
+            Duration::from_secs(15),
             super::process_job_ctx(&scoped, &cfg, &history, &root, JobId(401), &ctx),
         )
         .await
