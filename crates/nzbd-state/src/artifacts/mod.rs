@@ -49,6 +49,7 @@ pub use terminals::{
 #[cfg(test)]
 mod operation_index_tests;
 mod operation_queries;
+mod operation_retention;
 mod tasks;
 mod torrent;
 pub use torrent::TorrentSourceReader;
@@ -1024,6 +1025,10 @@ impl Inventory {
                  CREATE INDEX IF NOT EXISTS artifacts_bytes ON artifacts(bytes DESC,updated_at DESC,id);
                  COMMIT;",
             )?;
+        }
+        // Housekeeping never keeps a store from opening; the tick continues it.
+        if let Err(error) = operation_retention::at_open(&db) {
+            tracing::warn!(%error, "finished rename journals were not all removed at open");
         }
         fs::sync_directory(&fs::open_dir(state_dir)?)?;
         let worker_session = id(&db)?;
@@ -4058,6 +4063,7 @@ impl Inventory {
         Ok(())
     }
     pub fn compact(&self) -> Result<usize> {
+        self.prune_finished_operations()?;
         let _guard = self.mutation_guard()?;
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;

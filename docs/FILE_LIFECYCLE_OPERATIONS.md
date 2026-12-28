@@ -262,7 +262,9 @@ Lists are paged; file pages contain 200 entries. A manifest is bounded at 100,00
 entries and depth 64; recovery selection is at most 1,000 files. Scans stop with
 an explicit incomplete-result error after 2,000 directories. Terminal manifests
 and detailed events compact after 90 days; minimal identity and idempotence
-records remain. Files reported removed outside Runner are quiet tombstones.
+records remain. Rename journals (`par_restore`) of a deleted or vanished
+payload are removed after 7 days. A start that finds at least half of
+`artifacts.sqlite`, and 256 MiB, unused rewrites the file to return that space. Files reported removed outside Runner are quiet tombstones.
 
 During a filesystem outage, retry or review states remain visible. An unavailable
 root is not proof that a payload is gone. Resolve mounts/permissions, then retry
