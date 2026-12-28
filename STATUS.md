@@ -1,5 +1,18 @@
 # nzbd — Project Status
 
+## Workspace lookup is indexed; a slow commit keeps its verified work — 2026-12-28 (no version bump)
+
+Allocating an extraction or repair workspace looked up its logical key without
+an index, so it read and parsed every operation: 1.3 GB on the live node, with
+the inventory lock held. Recording live threads showed that read stopping queue
+saves for up to 28 s. The lookup now uses a partial index over the transform
+journals only.
+
+A post-processing record commit also gave up after the 10 s control deadline,
+which discarded a finished film's verification twice. It now waits up to five
+minutes for the owner's result and still ends at once when the attempt is
+cancelled. The cause of those two particular delays is not established.
+
 ## Renaming a large file no longer stops the queue — 2026-12-28 (no version bump)
 
 On the live node the queue owner stopped for 12 and 14 minutes, each time until

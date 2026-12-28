@@ -833,6 +833,7 @@ impl Inventory {
           CREATE INDEX IF NOT EXISTS operations_state ON operations(state);
           CREATE INDEX IF NOT EXISTS operations_artifact ON operations(artifact);
           CREATE INDEX IF NOT EXISTS operations_transform_scratch ON operations(json_extract(json_extract(data,'$.request'),'$.scratch.id'),json_extract(json_extract(data,'$.request'),'$.scratch.generation')) WHERE json_extract(data,'$.kind') IN ('extract','par_repair');
+          CREATE INDEX IF NOT EXISTS operations_logical_key ON operations(json_extract(json_extract(data,'$.request'),'$.logical_key')) WHERE json_extract(data,'$.kind') IN ('extract','par_repair');
           CREATE INDEX IF NOT EXISTS operations_scan_recent ON operations(json_extract(data,'$.kind'),json_extract(data,'$.created_at') DESC) WHERE json_extract(data,'$.kind')='scan';
           CREATE INDEX IF NOT EXISTS operations_kind ON operations(json_extract(data,'$.kind'));
           CREATE TABLE IF NOT EXISTS recoveries(id TEXT PRIMARY KEY,artifact TEXT NOT NULL,state TEXT NOT NULL,data TEXT NOT NULL);
