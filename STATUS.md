@@ -1,5 +1,16 @@
 # nzbd — Project Status
 
+## Renaming a large file no longer stops the queue — 2026-12-28 (no version bump)
+
+On the live node the queue owner stopped for 12 and 14 minutes, each time until
+the final rename of an 80 GB or 40 GB file returned. An owned rename reads the
+file twice, and this one ran inline on an async worker, which also held any task
+queued on that worker. Engine requests timed out meanwhile, so another job's
+finished processing was discarded and started again.
+
+The final rename and the publication diagnostics now run as blocking work, like
+the hashing around them.
+
 ## Repair starts when the PAR2 index is named like a volume — 2026-12-28 (no version bump)
 
 A release with one missing article out of 115,600 failed as beyond repair

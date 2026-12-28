@@ -4485,20 +4485,34 @@ async fn process_job_ctx_from_inner(
     let mut deobfuscated: Vec<(PathBuf, PathBuf)> = Vec::new();
     if from.includes(RestartPoint::Cleanup) && cfg.deobfuscate_final && par_ok && unpack_ok {
         stages.enter(PostStage::PostUnpackRename).await?;
-        deobfuscated = crate::deobfuscate::restore_media_extensions_owned(
-            &dir,
-            &par2_names,
-            Some((&engine.artifacts(), job_id.0)),
-        )?;
-        deobfuscated.extend(crate::deobfuscate::deobfuscate_dir_owned(
-            &dir,
-            job.params
-                .iter()
-                .find(|(key, _)| key == "*Cluster:original-dir")
-                .map_or(sanitized.as_str(), |(_, name)| name.as_str()),
-            &par2_names,
-            Some((&engine.artifacts(), job_id.0)),
-        )?);
+        // An owned rename reads the whole file twice. On an async worker that
+        // also parks any task queued behind it, the queue owner included.
+        let inventory = engine.artifacts();
+        let rename_dir = dir.clone();
+        let release = job
+            .params
+            .iter()
+            .find(|(key, _)| key == "*Cluster:original-dir")
+            .map_or_else(|| sanitized.clone(), |(_, name)| name.clone());
+        let protected = par2_names.clone();
+        deobfuscated = crate::attempt::current()
+            .expect("processing control")
+            .blocking(move |_| {
+                let custody = Some((&*inventory, job_id.0));
+                let mut renamed = crate::deobfuscate::restore_media_extensions_owned(
+                    &rename_dir,
+                    &protected,
+                    custody,
+                )?;
+                renamed.extend(crate::deobfuscate::deobfuscate_dir_owned(
+                    &rename_dir,
+                    &release,
+                    &protected,
+                    custody,
+                )?);
+                Ok(renamed)
+            })
+            .await?;
         for (from, to) in &deobfuscated {
             tracing::info!(
                 job = job_id.0,
@@ -4988,14 +5002,21 @@ async fn process_job_ctx_from_inner(
                     .map_err(PostError::from)?;
                 let mut diagnostics = match &assessed_inputs {
                     Some(diagnostics) => diagnostics.clone(),
-                    None => publication_diagnostics(
-                        &job,
-                        &source,
-                        &consumed_archive_paths,
-                        &verified_payload_paths,
-                        &terminal_unusable_archive_paths,
-                        &probed_payload_paths,
-                    )?,
+                    None => {
+                        let (job, source) = (job.clone(), source.clone());
+                        let consumed = consumed_archive_paths.clone();
+                        let verified = verified_payload_paths.clone();
+                        let unusable = terminal_unusable_archive_paths.clone();
+                        let probed = probed_payload_paths.clone();
+                        crate::attempt::current()
+                            .expect("processing control")
+                            .blocking(move |_| {
+                                publication_diagnostics(
+                                    &job, &source, &consumed, &verified, &unusable, &probed,
+                                )
+                            })
+                            .await?
+                    }
                 };
                 for path in &password_required_archive_paths {
                     diagnostics.insert(
@@ -11620,6 +11641,85 @@ mod decision_tests {
         assert_eq!(result, PpFinal::Success);
         assert_eq!(std::fs::read(dir.join("payload.bin")).unwrap(), bytes);
         engine.end_post_admission(admission).await.unwrap();
+        engine.shutdown().await;
+    }
+    /// Renaming a finished file reads all of it. This runtime has one thread,
+    /// so doing that inline would stop every other task until it returned.
+    #[tokio::test]
+    async fn final_rename_of_a_large_file_does_not_stop_other_tasks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("processing");
+        std::fs::create_dir(&root).unwrap();
+        let engine = nzbd_engine::Engine::spawn(nzbd_engine::EngineConfig::single_node(
+            vec![],
+            temp.path().join("state"),
+            root.clone(),
+            Default::default(),
+            None,
+        ))
+        .await
+        .unwrap();
+        let hashed = "0123456789abcdef0123456789abcdef.mkv";
+        let mut request = job(vec![file(1, hashed, None)], vec![]);
+        request.id = JobId(403);
+        request.name = "Some.Film.2020.1080p.BluRay-GRP".into();
+        request.dir_name = "film".into();
+        request.status = JobStatus::Completed;
+        let dir = root.join(nzbd_engine::queue::job_dir_name(&request));
+        engine.artifacts().allocate(403, &root, &dir).unwrap();
+        std::fs::File::create(dir.join(hashed))
+            .unwrap()
+            .set_len(64 << 20)
+            .unwrap();
+        engine
+            .import_fixture_job(request, false, false)
+            .await
+            .unwrap();
+        let history = Arc::new(
+            HistoryDb::open(&temp.path().join("history.sqlite"), Some(temp.path())).unwrap(),
+        );
+        let cfg = PostConfig {
+            unpack: false,
+            cleanup: false,
+            failure_action: FailureAction::None,
+            ..Default::default()
+        };
+        let longest = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+        let gaps = longest.clone();
+        let heartbeat = tokio::spawn(async move {
+            let mut last = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let mut longest = gaps.lock().unwrap();
+                *longest = (*longest).max(last.elapsed());
+                last = std::time::Instant::now();
+            }
+        });
+        super::process_job_ctx(
+            &engine,
+            &cfg,
+            &history,
+            &root,
+            JobId(403),
+            &PpCtx::default(),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        heartbeat.abort();
+        let row = history.get(JobId(403)).unwrap().unwrap();
+        let rename = row
+            .stages
+            .iter()
+            .find(|stage| stage.stage == PostStage::PostUnpackRename)
+            .and_then(|stage| stage.ms)
+            .expect("the rename stage ran");
+        assert!(!dir.join(hashed).exists(), "the file was renamed");
+        let longest = longest.lock().unwrap().as_millis() as u64;
+        assert!(
+            longest * 2 < rename,
+            "other tasks stopped for {longest} ms of a {rename} ms rename"
+        );
         engine.shutdown().await;
     }
     #[tokio::test]
