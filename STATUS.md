@@ -1,5 +1,18 @@
 # nzbd — Project Status
 
+## Rename journals of finished downloads are removed — 2026-12-28 (no version bump)
+
+Each owned rename journals its source's whole manifest, and nothing ever removed
+those rows. On the live node 38,380 of them held 1.2 GB of a 1.6 GB store, on a
+4 GB volume that also holds the queue. Every start read and hashed all of them.
+
+A rename journal is evidence only for a payload that still exists. Seven days
+after an artifact is `deleted` or `source_gone`, its settled `par_restore` rows
+are removed: the whole backlog when the store opens, then 100 per maintenance
+tick. An open that finds most of the file unused also rewrites it, because
+SQLite does not return freed pages. On a copy of the live store the first open
+took 19 s and left 425 MB; no other row changed.
+
 ## Every published video gets its extension — 2026-12-28 (no version bump)
 
 A complete 19 GB MP4 was published under its release name with no extension, so
