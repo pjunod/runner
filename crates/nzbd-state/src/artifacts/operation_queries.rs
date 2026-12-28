@@ -6,6 +6,11 @@ pub(super) const TRANSFORM_SCRATCH_GENERATION: &str = "SELECT data FROM operatio
 
 pub(super) const TORRENT_TRANSFORM_SCRATCH: &str = "SELECT data FROM operations WHERE artifact=?1 AND state='succeeded' AND json_extract(data,'$.kind') IN ('extract','par_repair') AND json_extract(json_extract(data,'$.request'),'$.scratch.id')=?2 LIMIT 1";
 
+/// The newest workspace for one logical transform. Only transform journals
+/// carry a logical key, so the lookup must never read the other kinds: their
+/// requests hold whole file inventories and make up most of the database.
+pub(super) const WORKSPACE_LOGICAL_KEY: &str = "SELECT data FROM operations WHERE rowid=(SELECT MAX(operation) FROM (SELECT rowid AS operation FROM operations WHERE id=?1 UNION ALL SELECT rowid FROM operations WHERE json_extract(data,'$.kind') IN ('extract','par_repair') AND json_extract(json_extract(data,'$.request'),'$.logical_key')=?1))";
+
 pub(super) const DISCOVERY_STATUS: &str = "SELECT data FROM operations WHERE json_extract(data,'$.kind')='scan' ORDER BY json_extract(data,'$.created_at') DESC LIMIT 1";
 
 pub(super) const COMPLETED_RELOCATIONS: &str = "SELECT id FROM operations WHERE state='succeeded' AND json_extract(data,'$.kind')='relocate' AND json_extract(json_extract(data,'$.request'),'$.source.id')=?1 AND json_extract(json_extract(data,'$.request'),'$.source.generation')=?2 AND COALESCE(json_extract(json_extract(data,'$.request'),'$.cleanup_done'),0)=0 ORDER BY rowid";

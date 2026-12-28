@@ -1,10 +1,11 @@
 use super::*;
 use rusqlite::types::Value;
 
-const INDEXES: [&str; 3] = [
+const INDEXES: [&str; 4] = [
     "operations_transform_scratch",
     "operations_scan_recent",
     "operations_kind",
+    "operations_logical_key",
 ];
 
 fn operation(key: &str, kind: &str, state: &str, request: serde_json::Value) -> Operation {
@@ -73,6 +74,14 @@ fn cases() -> Vec<(&'static str, Vec<Value>, &'static str)> {
             INDEXES[2],
         ),
         (TORRENT_COPY_COMPACTION, vec![Value::Integer(0)], INDEXES[2]),
+        (
+            WORKSPACE_LOGICAL_KEY,
+            vec![text("logical-extract")],
+            INDEXES[3],
+        ),
+        // A journal written before logical keys existed is found by its id.
+        (WORKSPACE_LOGICAL_KEY, vec![text("extract")], INDEXES[3]),
+        (WORKSPACE_LOGICAL_KEY, vec![text("missing")], INDEXES[3]),
     ]
 }
 
@@ -110,6 +119,22 @@ fn operation_indexes_upgrade_existing_inventory_and_cover_production_queries() {
                     "succeeded",
                     serde_json::json!({
                         "scratch": {"id": format!("scratch-{kind}"), "generation": "g"}
+                    }),
+                ),
+            )
+            .unwrap();
+        }
+        // The same logical transform allocated twice: the later one wins.
+        for key in ["logical-extract", "logical-extract-retry"] {
+            save_operation(
+                &tx,
+                &operation(
+                    key,
+                    "extract",
+                    "succeeded",
+                    serde_json::json!({
+                        "logical_key": "logical-extract",
+                        "scratch": {"id": format!("scratch-{key}"), "generation": "g"}
                     }),
                 ),
             )
@@ -163,6 +188,15 @@ fn operation_indexes_upgrade_existing_inventory_and_cover_production_queries() {
         assert_eq!(latest.id, "new-scan");
         assert!(!before[9].is_empty());
         assert!(!before[10].is_empty());
+        for (case, expected) in [(11, "logical-extract-retry"), (12, "extract")] {
+            let found: Operation = serde_json::from_str(match &before[case][0][0] {
+                Value::Text(raw) => raw,
+                _ => panic!("expected operation JSON"),
+            })
+            .unwrap();
+            assert_eq!(found.id, expected);
+        }
+        assert!(before[13].is_empty());
     }
     inventory.close().unwrap();
     drop(inventory);

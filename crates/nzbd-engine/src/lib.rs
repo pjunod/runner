@@ -2856,6 +2856,7 @@ impl EngineHandle {
             .post_scope
             .clone()
             .ok_or_else(|| EngineError::Lifecycle("post-processing scope is absent".into()))?;
+        let cancellation = admission.cancellation.clone();
         let (reply, rx) = oneshot::channel();
         self.send(QueueCommand::ApplyPostRecord {
             admission,
@@ -2864,7 +2865,7 @@ impl EngineHandle {
             reply,
         })
         .await?;
-        owner_reply(rx).await
+        post_commit_reply(rx, &cancellation).await
     }
     pub async fn import_job_if_present(&self, job: nzbd_types::Job) -> Result<bool, EngineError> {
         if self.post_scope.is_some() {
@@ -3413,6 +3414,27 @@ async fn owner_reply<T>(reply: oneshot::Receiver<T>) -> Result<T, EngineError> {
         .map_err(|_| EngineError::Closed)
 }
 
+/// Wait for the durable result of a post-processing record.
+///
+/// The owner is already committing it, and giving up early would discard the
+/// finished verification behind it: a full read of the job. No operator waits
+/// on this reply, so a slow state volume gets minutes instead of the control
+/// deadline. Cancelling the attempt still ends the wait at once.
+async fn post_commit_reply<T>(
+    reply: oneshot::Receiver<T>,
+    cancellation: &CancellationToken,
+) -> Result<T, EngineError> {
+    tokio::select! {
+        biased;
+        reply = tokio::time::timeout(Duration::from_secs(300), reply) => reply
+            .map_err(|_| EngineError::Timeout("waiting for the post-processing commit"))?
+            .map_err(|_| EngineError::Closed),
+        _ = cancellation.cancelled() => Err(EngineError::Lifecycle(
+            "post-processing was cancelled during its commit".into(),
+        )),
+    }
+}
+
 /// Reserved durable queue key for qBittorrent tag passthrough. Admission
 /// callers cannot set it through `params`; only the typed torrent option is
 /// copied here by the queue owner after duplicate detection.
@@ -3475,6 +3497,28 @@ mod owner_deadline_tests {
         let (reply, rx) = oneshot::channel();
         reply.send(true).unwrap();
         assert!(owner_reply(rx).await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn post_commit_outlasts_a_slow_save_but_not_a_cancelled_attempt() {
+        let cancellation = CancellationToken::new();
+        let (reply, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(45)).await;
+            let _ = reply.send(true);
+        });
+        assert!(post_commit_reply(rx, &cancellation).await.unwrap());
+
+        let (_reply, rx) = oneshot::channel::<bool>();
+        let error = post_commit_reply(rx, &cancellation).await.unwrap_err();
+        assert!(matches!(error, EngineError::Timeout(_)), "{error}");
+
+        let (_reply, rx) = oneshot::channel::<bool>();
+        let begun = tokio::time::Instant::now();
+        cancellation.cancel();
+        let error = post_commit_reply(rx, &cancellation).await.unwrap_err();
+        assert!(matches!(error, EngineError::Lifecycle(_)), "{error}");
+        assert!(begun.elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test]

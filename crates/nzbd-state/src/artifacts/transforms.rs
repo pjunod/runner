@@ -248,10 +248,16 @@ impl Inventory {
             .ok_or_else(|| Error::Conflict("transform namespace remains in use".into()))?;
         let source_before = source.clone();
         let logical_key = format!("{kind}-{}-{}-{token}", source.id, source.generation);
-        let raw: Option<String> = self.db.lock().unwrap().query_row(
-            "SELECT data FROM operations WHERE (id=?1 OR json_extract(json_extract(data,'$.request'),'$.logical_key')=?1) ORDER BY rowid DESC LIMIT 1",
-            [&logical_key], |row| row.get(0),
-        ).optional()?;
+        let raw: Option<String> = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                super::operation_queries::WORKSPACE_LOGICAL_KEY,
+                [&logical_key],
+                |row| row.get(0),
+            )
+            .optional()?;
         let mut key = logical_key.clone();
         if let Some(raw) = raw {
             let op: Operation = serde_json::from_str(&raw)?;
