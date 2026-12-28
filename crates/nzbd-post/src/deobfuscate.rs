@@ -208,64 +208,6 @@ pub fn restore_media_extensions_owned(
     custody: crate::rename::Custody<'_>,
 ) -> Result<Vec<(PathBuf, PathBuf)>, crate::PostError> {
     use std::io::Read;
-    fn vint(bytes: &[u8], at: &mut usize) -> Option<usize> {
-        let first = *bytes.get(*at)?;
-        let n = first.leading_zeros() as usize + 1;
-        if n > 8 {
-            return None;
-        }
-        let mut value = usize::from(first & (0xff >> n));
-        *at += 1;
-        for _ in 1..n {
-            value = value
-                .checked_mul(256)?
-                .checked_add(usize::from(*bytes.get(*at)?))?;
-            *at += 1;
-        }
-        Some(value)
-    }
-    fn kind(bytes: &[u8]) -> Option<&'static str> {
-        if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
-            let mut at = 4;
-            let size = vint(bytes, &mut at)?;
-            let end = at.checked_add(size)?;
-            if end > bytes.len() {
-                return None;
-            }
-            let bytes = &bytes[..end];
-            while at < end {
-                let start = at;
-                let first = *bytes.get(at)?;
-                let id_len = first.leading_zeros() as usize + 1;
-                if id_len > 4 {
-                    return None;
-                }
-                at = at.checked_add(id_len)?;
-                let id = bytes.get(start..at)?;
-                let len = vint(bytes, &mut at)?;
-                let data = bytes.get(at..at.checked_add(len)?)?;
-                if id == [0x42, 0x82] {
-                    return match data {
-                        b"matroska" => Some("mkv"),
-                        b"webm" => Some("webm"),
-                        _ => None,
-                    };
-                }
-                at += len;
-            }
-        }
-        if bytes.get(..4) == Some(b"RIFF") && bytes.get(8..12) == Some(b"AVI ") {
-            return Some("avi");
-        }
-        if bytes.get(4..8) == Some(b"ftyp") {
-            return match bytes.get(8..12)? {
-                b"M4A " => Some("m4a"),
-                b"isom" | b"iso2" | b"mp41" | b"mp42" | b"avc1" | b"M4V " => Some("mp4"),
-                _ => None,
-            };
-        }
-        None
-    }
     let mut plan = Vec::new();
     let listed = crate::namespace::files(dir).at("list", dir)?;
     for path in listed {
@@ -294,10 +236,10 @@ pub fn restore_media_extensions_owned(
                 },
                 other => crate::PostError::Artifact(other),
             })?
-            .take(4096)
+            .take(crate::container::HEAD_BYTES as u64)
             .read_to_end(&mut bytes)
             .at("read", &path)?;
-        if let Some(ext) = kind(&bytes) {
+        if let Some(ext) = crate::container::extension(&bytes) {
             plan.push((path.clone(), path.with_extension(ext)));
         }
     }
@@ -479,6 +421,27 @@ mod tests {
         assert!(tmp.path().join("unknown").is_file());
         std::fs::write(tmp.path().join("random1"), mkv).unwrap();
         assert!(restore_media_extensions(tmp.path(), &protected).is_err());
+    }
+
+    /// The head of a real post (F1, 2026-12-28): `iso4` was not on the list
+    /// of MP4 brands, so the film was published with no extension and the
+    /// importer discarded it as holding no media.
+    #[test]
+    fn an_mp4_of_any_brand_is_published_under_the_release_name_with_its_extension() {
+        let mut film = b"\x00\x00\x00\x14ftypiso4\x00\x00\x00\x01iso4\x00,\xbcCmoov".to_vec();
+        for brand in [b"iso4", b"iso6", b"dby1", b"M4V ", b"3gp5"] {
+            film[8..12].copy_from_slice(brand);
+            let tmp = tempfile::tempdir().unwrap();
+            let posted = "f5a07d87438171915183a0d4c70ba2818ab3";
+            std::fs::write(tmp.path().join(posted), &film).unwrap();
+            restore_media_extensions(tmp.path(), &Default::default()).unwrap();
+            deobfuscate_dir(tmp.path(), "Some.Film.2025.2160p-GRP", &Default::default()).unwrap();
+            assert!(
+                tmp.path().join("Some.Film.2025.2160p-GRP.mp4").is_file(),
+                "{}",
+                String::from_utf8_lossy(brand)
+            );
+        }
     }
 
     #[test]

@@ -21,6 +21,7 @@ use std::path::PathBuf;
 
 pub mod archive_lock;
 mod attempt;
+mod container;
 pub mod deobfuscate;
 mod fingerprint;
 pub use fingerprint::FileStamp;

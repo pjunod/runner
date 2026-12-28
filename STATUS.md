@@ -1,5 +1,16 @@
 # nzbd — Project Status
 
+## Every published video gets its extension — 2026-12-28 (no version bump)
+
+A complete 19 GB MP4 was published under its release name with no extension, so
+Curator found no media in it and deleted it. The final rename recognised six MP4
+brands, and this file's was `iso4`. The publication check accepts any brand, so
+the job still counted as a success.
+
+Both steps now read one table (`nzbd-post/src/container.rs`). Any MP4 brand
+except an image one is named `.mp4`, and MOV, TS, M2TS, MPG, ISO, WMV and the
+common audio containers are named too.
+
 ## Workspace lookup is indexed; a slow commit keeps its verified work — 2026-12-28 (no version bump)
 
 Allocating an extraction or repair workspace looked up its logical key without

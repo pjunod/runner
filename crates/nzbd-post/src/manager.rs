@@ -7140,7 +7140,7 @@ fn media_by_content(path: &Path) -> bool {
 /// recognised non-media format (archives), `None` when inconclusive.
 fn sniff_media(path: &Path) -> Option<bool> {
     let mut file = std::fs::File::open(path).ok()?;
-    let mut head = vec![0u8; 0x8006];
+    let mut head = vec![0u8; crate::container::HEAD_BYTES];
     let mut filled = 0;
     while filled < head.len() {
         match file.read(&mut head[filled..]) {
@@ -7155,16 +7155,11 @@ fn sniff_media(path: &Path) -> Option<bool> {
     if at(0, b"Rar!\x1a\x07") || at(0, b"7z\xbc\xaf\x27\x1c") || at(0, b"PK\x03\x04") {
         return Some(false);
     }
-    let media = at(0, &[0x1a, 0x45, 0xdf, 0xa3]) // EBML: Matroska / WebM
-        || at(4, b"ftyp") // ISO base media: MP4 / MOV / M4V
-        || (at(0, b"RIFF") && (at(8, b"AVI ") || at(8, b"WAVE")))
-        || (at(0, &[0x47]) && at(188, &[0x47]) && at(376, &[0x47])) // MPEG-TS
-        || (at(4, &[0x47]) && at(196, &[0x47])) // M2TS (4-byte timecode prefix)
-        || at(0, &[0x00, 0x00, 0x01, 0xba]) // MPEG-PS / VOB
-        || at(0x8001, b"CD001") // ISO 9660
-        || at(0, b"fLaC")
-        || at(0, b"OggS")
-        || at(0, b"ID3");
+    // An EBML header without a readable DocType and an image brand have no
+    // extension in the shared table, but their signature still counts here.
+    let media = crate::container::extension(&head).is_some()
+        || at(0, &[0x1a, 0x45, 0xdf, 0xa3])
+        || at(4, b"ftyp");
     media.then_some(true)
 }
 
