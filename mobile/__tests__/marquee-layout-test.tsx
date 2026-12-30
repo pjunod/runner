@@ -1,5 +1,5 @@
 import React from 'react';
-import { Alert, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput } from 'react-native';
+import { Alert, Modal, ScrollView, StyleSheet, Text, TextInput } from 'react-native';
 import { DashboardScreen, JobCard, makeStyles } from '../src/screens/DashboardScreen';
 import { ActionButton } from '../src/components/ActionButton';
 import { DisplaySheet, ThemeSwitcher } from '../src/components/ThemeSwitcher';
@@ -43,6 +43,10 @@ function card(j: JobSummary) {
     movable={false} sectionKey={queueSectionKey(j)} sectionLabel="Test" styles={styles} tone={{ accent: theme.accent, background: 'rgba(1, 2, 3, 0.1)' }} />;
 }
 const flat = (style: any) => StyleSheet.flatten(typeof style === 'function' ? style({ pressed: false }) : style);
+// React Native's Pressable is a forwardRef. Locate rendered controls by
+// their action and semantics, as the queue interaction tests do.
+const buttonsIn = (node: any) => node.findAll((n: any) =>
+  n.props.accessibilityRole === 'button' && typeof n.props.onPress === 'function');
 const badges = () => tree.root.findAll((n: any) => typeof n.type === 'string' && n.props.style === styles.statusBadge);
 
 test.each([
@@ -93,13 +97,13 @@ test('the open Display picker follows layout changes with the Marquee palette ac
   for (const layout of ['classic', 'marquee', 'plex', 'theater'] as const) {
     mockLayout = layout;
     await act(async () => tree.update(<ThemeSwitcher />));
-    const buttons = tree.root.findAllByType(Pressable);
+    const buttons = buttonsIn(tree.root);
     const choices = buttons.filter((button: any) => button.props.accessibilityState?.selected !== undefined);
     const done = buttons.find((button: any) => button.findAllByType(Text).some((t: any) => t.props.children === 'Done'));
     expect(choices.length).toBeGreaterThan(0);
     const scroll = tree.root.findByType(ScrollView);
     const explanation = scroll.findAllByType(Text).filter((t: any) => t.props.children === 'Layout, color scheme, and appearance are independent.');
-    const scrollingButtons = scroll.findAllByType(Pressable);
+    const scrollingButtons = buttonsIn(scroll);
     expect(scrollingButtons).toHaveLength(choices.length);
     expect(scrollingButtons).not.toContain(done);
     expect(explanation).toHaveLength(layout === 'marquee' ? 1 : 0);
@@ -124,7 +128,7 @@ test('the open Display picker follows layout changes with the Marquee palette ac
 });
 
 function highPriorityButton(container: any) {
-  const buttons = container.findAllByType(Pressable).filter((button: any) => button.props.accessibilityState?.selected !== undefined);
+  const buttons = buttonsIn(container).filter((button: any) => button.props.accessibilityState?.selected !== undefined);
   expect(buttons.map((button: any) => button.findByType(Text).props.children)).toEqual(DOWNLOAD_PRIORITIES.map(choice => choice.label));
   for (const button of buttons) {
     expect(flat(button.props.style)).toMatchObject({ minWidth: 48, minHeight: 48 });
@@ -164,13 +168,13 @@ test('Marquee scrolls both lanes, volume rows and expanded job controls together
     job(2, 'paused'),
   ], status }, setJobPriority, error: 'Action failed' });
 
-  const paused = tree.root.findAllByType(Pressable).find((button: any) =>
+  const paused = buttonsIn(tree.root).find((button: any) =>
     button.props.accessibilityRole === 'button' && button.props.accessibilityLabel?.startsWith('Paused,'));
   expect(flat(paused.props.style)).toMatchObject({ minWidth: 48, minHeight: 48 });
   const queue = tree.root.findByType(ScrollView);
   const error = tree.root.findByProps({ accessibilityLabel: 'View full messages' }).findByType(Text);
   expect(error.props.numberOfLines).toBe(1);
-  const retry = tree.root.findAllByType(Pressable).find((button: any) =>
+  const retry = buttonsIn(tree.root).find((button: any) =>
     button.findAllByType(Text).some((text: any) => text.props.children === 'Retry'));
   expect(flat(retry.props.style)).toMatchObject({ minWidth: 48, minHeight: 48 });
   expect(queue.findAll((n: any) => n.props.accessibilityRole === 'tablist')).toHaveLength(0);
@@ -184,7 +188,7 @@ test('Marquee scrolls both lanes, volume rows and expanded job controls together
   for (const volume of storage) expect(texts).toContain(volume.path);
 
   const active = queue.findAllByType(JobCard).find((item: any) => item.props.job.id === 1);
-  const cardButton = active.findByType(Pressable);
+  const cardButton = buttonsIn(active)[0];
   await act(async () => cardButton.props.onPress());
   const high = highPriorityButton(queue);
   await act(async () => high.props.onPress());
