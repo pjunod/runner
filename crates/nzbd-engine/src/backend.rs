@@ -100,6 +100,9 @@ pub enum BackendCommand {
 pub struct TransferProgress {
     pub downloaded_bytes: u64,
     pub verified_bytes: u64,
+    /// The backend has finished checking, so its verified counts are current
+    /// facts that may correct a higher checkpoint, not only raise it.
+    pub verified_settled: bool,
     /// Hash-verified content-file bytes in the persisted inventory order.
     pub file_progress_bytes: Vec<u64>,
     pub uploaded_bytes: u64,

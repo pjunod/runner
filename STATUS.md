@@ -1,5 +1,19 @@
 # nzbd — Project Status
 
+## Torrent progress counts only verified data — 2026-12-30 (no version bump)
+
+A new 94 GiB torrent showed 93% with under 1 GiB downloaded. While rqbit checks
+the disk it reports how far the scan has read, missing pieces included, in the
+same field it later uses for verified bytes. Runner recorded that as verified,
+and the checkpoint could only rise. The false bytes were also charged to
+download usage and quota.
+
+The scan position is no longer reported as progress. Once the check finishes,
+the engine's count replaces the checkpoint of a torrent that is not yet ready,
+so records already inflated correct themselves. Their false bytes stay in the
+usage totals, and the real download is charged as it arrives. A moving disk
+check still counts as activity, so a long one keeps its download slot.
+
 ## Rename journals of finished downloads are removed — 2026-12-28 (no version bump)
 
 Each owned rename journals its source's whole manifest, and nothing ever removed
