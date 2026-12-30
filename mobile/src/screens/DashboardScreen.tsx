@@ -303,7 +303,7 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
   // queue could scroll back. Show feedback outside the moving job list.
   // Use one fixed action row even if both messages arrive at once. The
   // platform dialog can show the entire job name and error at any text size.
-  const feedback = marquee ? (error || notice) && (
+  const feedback = !(error || notice) ? null : marquee ? (
     <View style={[error ? styles.errorBanner : styles.notice, styles.feedbackBar]}>
       <Pressable
         accessibilityRole="button"
@@ -313,9 +313,8 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
         style={styles.messageButton}
       >
         <Text accessibilityLiveRegion="polite" numberOfLines={1} style={error ? styles.retryText : styles.noticeText}>
-          {error || notice}
+          ⓘ {error || notice}
         </Text>
-        <Text numberOfLines={1} style={error ? styles.retryText : styles.noticeText}>Details</Text>
       </Pressable>
       {error ? (
         <Pressable accessibilityRole="button" style={styles.retryTarget} onPress={() => void refresh()}>

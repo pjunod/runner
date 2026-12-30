@@ -161,7 +161,7 @@ test('Marquee scrolls both lanes, volume rows and expanded job controls together
   await renderDashboard({ snapshot: { jobs: [job(1, 'downloading', { priority: 0 })], status }, setJobPriority, error: 'Action failed' });
 
   const queue = tree.root.findByType(ScrollView);
-  const error = tree.root.findByProps({ children: 'Action failed' });
+  const error = tree.root.findByProps({ accessibilityLabel: 'View full messages' }).findByType(Text);
   expect(error.props.numberOfLines).toBe(1);
   const retry = tree.root.findAllByType(Pressable).find((button: any) =>
     button.findAllByType(Text).some((text: any) => text.props.children === 'Retry'));
@@ -172,7 +172,7 @@ test('Marquee scrolls both lanes, volume rows and expanded job controls together
   }
   const texts = queue.findAllByType(Text).map((t: any) => t.props.children);
   expect(texts).not.toContain('Action failed');
-  expect(tree.root.findAllByType(Text).some((n: any) => n.props.children === 'Action failed')).toBe(true);
+  expect(error.props.children).toContain('Action failed');
   expect(texts).toContain('Downloads are held because the configured quota was reached.');
   for (const volume of storage) expect(texts).toContain(volume.path);
 
