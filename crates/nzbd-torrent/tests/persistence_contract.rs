@@ -190,6 +190,7 @@ async fn nzbd_authoritative_restore_survives_process_kill_without_promoting_unve
             preferred_id: Some(preferred_id),
             selected_files: None,
             output_root: None,
+            layout: Default::default(),
         }])
         .await
         .unwrap();

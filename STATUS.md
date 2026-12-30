@@ -1,5 +1,32 @@
 # nzbd — Project Status
 
+## Multi-file torrents get their own folder — 2026-12-30 (no version bump)
+
+A finished multi-file torrent showed "missing files" with every file present.
+The engine wrote its files straight into the shared torrent folder, while
+Runner looked for them in a folder named after the torrent. Two torrents with
+a file of the same name would also have written to the same path.
+
+One rule in `nzbd-torrent` (`PayloadLayout`) now decides the folder for the
+download, the existing-path checks, restart recovery and the reported path. A
+multi-file torrent gets a named folder. A media-manager torrent already has a
+private folder and keeps its files directly in it. The qBittorrent file list
+includes the folder, so its names still resolve against `save_path`.
+
+A start that arrived while the engine was still checking the disk began a
+second check of the same torrent. The check that ended last found its files
+already handed over and failed the torrent, and Runner did not send the start
+again. Such a start now waits until the check ends.
+
+After a restart, a torrent with padding files selected the wrong files. Runner
+numbers files without padding and the engine counts it, so the later files were
+left out: a finished torrent never became ready, and an unfinished one would
+have skipped them. The numbers are now translated.
+
+Files an earlier version left loose in the shared folder are not moved. Stop
+Runner and move them into `<torrent folder>/<torrent name>/` before the new
+version first starts, or the torrent downloads again.
+
 ## Torrent progress counts only verified data — 2026-12-30 (no version bump)
 
 A new 94 GiB torrent showed 93% with under 1 GiB downloaded. While rqbit checks
