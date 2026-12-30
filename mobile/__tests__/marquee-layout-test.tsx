@@ -1,5 +1,5 @@
 import React from 'react';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, TextInput } from 'react-native';
+import { Alert, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput } from 'react-native';
 import { DashboardScreen, JobCard, makeStyles } from '../src/screens/DashboardScreen';
 import { ActionButton } from '../src/components/ActionButton';
 import { DisplaySheet, ThemeSwitcher } from '../src/components/ThemeSwitcher';
@@ -162,7 +162,7 @@ test('Marquee scrolls both lanes, volume rows and expanded job controls together
 
   const queue = tree.root.findByType(ScrollView);
   const error = tree.root.findByProps({ children: 'Action failed' });
-  expect(error.props.numberOfLines).toBe(2);
+  expect(error.props.numberOfLines).toBe(1);
   const retry = tree.root.findAllByType(Pressable).find((button: any) =>
     button.findAllByType(Text).some((text: any) => text.props.children === 'Retry'));
   expect(flat(retry.props.style)).toMatchObject({ minWidth: 48, minHeight: 48 });
@@ -184,8 +184,15 @@ test('Marquee scrolls both lanes, volume rows and expanded job controls together
   expect(queue.findAllByProps({ accessibilityLabel: 'Dismiss message' })).toHaveLength(0);
   const dismiss = tree.root.findByProps({ accessibilityLabel: 'Dismiss message' });
   expect(flat(dismiss.props.style)).toMatchObject({ minWidth: 48, minHeight: 48 });
-  expect(dismiss.findByType(Text).props.numberOfLines).toBe(2);
-  expect(dismiss.props.accessibilityHint).toContain('High'.toLowerCase());
+  const details = tree.root.findByProps({ accessibilityLabel: 'View full messages' });
+  expect(flat(details.props.style)).toMatchObject({ minWidth: 48, minHeight: 48 });
+  expect(flat(details.parent.props.style)).toMatchObject({ height: 56 });
+  const show = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+  await act(async () => details.props.onPress());
+  expect(show).toHaveBeenCalledWith('Messages', expect.stringContaining('Action failed'));
+  expect(show).toHaveBeenCalledWith('Messages', expect.stringContaining('high priority'));
+  await act(async () => dismiss.props.onPress());
+  expect(tree.root.findAllByProps({ accessibilityLabel: 'Dismiss message' })).toHaveLength(0);
   expect(queue.findByProps({ accessibilityLabel: 'Pause' })).toBeDefined();
 });
 

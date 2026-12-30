@@ -301,14 +301,42 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
   );
   // A refresh can clear an action error before someone at the bottom of the
   // queue could scroll back. Show feedback outside the moving job list.
-  const feedback = (
+  // Use one fixed action row even if both messages arrive at once. The
+  // platform dialog can show the entire job name and error at any text size.
+  const feedback = marquee ? (error || notice) && (
+    <View style={[error ? styles.errorBanner : styles.notice, styles.feedbackBar]}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="View full messages"
+        accessibilityHint={[error, notice].filter(Boolean).join('\n')}
+        onPress={() => Alert.alert('Messages', [error, notice].filter(Boolean).join('\n\n'))}
+        style={styles.messageButton}
+      >
+        <Text accessibilityLiveRegion="polite" numberOfLines={1} style={error ? styles.retryText : styles.noticeText}>
+          {error || notice}
+        </Text>
+        <Text numberOfLines={1} style={error ? styles.retryText : styles.noticeText}>Details</Text>
+      </Pressable>
+      {error ? (
+        <Pressable accessibilityRole="button" style={styles.retryTarget} onPress={() => void refresh()}>
+          <Text numberOfLines={1} style={styles.retryText}>Retry</Text>
+        </Pressable>
+      ) : null}
+      {notice ? (
+        <Pressable accessibilityRole="button" accessibilityLabel="Dismiss message"
+          onPress={() => setNotice(null)} style={styles.retryTarget}>
+          <Text style={styles.noticeText}>×</Text>
+        </Pressable>
+      ) : null}
+    </View>
+  ) : (
     <>
       {error ? (
         <View style={styles.errorBanner}>
-          <Text accessibilityLiveRegion="polite" numberOfLines={marquee ? 2 : undefined} style={styles.errorText}>
+          <Text accessibilityLiveRegion="polite" style={styles.errorText}>
             {error}
           </Text>
-          <Pressable accessibilityRole="button" style={marquee && styles.retryTarget} onPress={() => void refresh()}>
+          <Pressable accessibilityRole="button" onPress={() => void refresh()}>
             <Text style={styles.retryText}>Retry</Text>
           </Pressable>
         </View>
@@ -317,11 +345,10 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Dismiss message"
-          accessibilityHint={marquee ? notice : undefined}
           onPress={() => setNotice(null)}
-          style={[styles.notice, marquee && styles.retryTarget]}
+          style={styles.notice}
         >
-          <Text accessibilityLiveRegion="polite" numberOfLines={marquee ? 2 : undefined} ellipsizeMode={marquee ? "middle" : undefined} style={styles.noticeText}>
+          <Text accessibilityLiveRegion="polite" style={styles.noticeText}>
             {notice}
           </Text>
         </Pressable>
@@ -1396,7 +1423,9 @@ export const makeStyles = (theme: Theme) =>
       maxWidth: '100%',
     },
     queuePausedText: { color: theme.warning, fontSize: 12, fontWeight: '700' },
-    retryTarget: { ...marqueeTarget, justifyContent: 'center' },
+    feedbackBar: { flexDirection: 'row', height: 56, alignItems: 'center', paddingVertical: 0, paddingHorizontal: 12, gap: 6 },
+    messageButton: { ...marqueeTarget, flex: 1, justifyContent: 'center' },
+    retryTarget: { ...marqueeTarget, justifyContent: 'center', alignItems: 'center', maxWidth: '35%' },
     errorBanner: {
       paddingHorizontal: 18,
       paddingVertical: 10,
