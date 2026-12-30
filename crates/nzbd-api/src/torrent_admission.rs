@@ -3012,23 +3012,39 @@ mod tests {
     /// Path components and contents.
     type PayloadFile = (&'static [&'static str], &'static [u8]);
 
-    /// A torrent whose info dictionary lists its files, as releases do.
+    /// A torrent whose info dictionary lists its files, with padding files
+    /// that align each one to a piece, as releases do.
     fn multi_file_metainfo(name: &str, files: &[PayloadFile]) -> Vec<u8> {
         fn text(out: &mut Vec<u8>, value: &str) {
             out.extend_from_slice(format!("{}:{value}", value.len()).as_bytes());
         }
-        let payload = files.iter().flat_map(|(_, data)| data.to_vec());
-        let digest = Sha1::digest(payload.collect::<Vec<_>>());
+        const PIECE: usize = 16 * 1024;
         let mut out = b"d4:infod5:filesl".to_vec();
-        for (path, data) in files {
+        let mut payload = Vec::new();
+        for (index, (path, data)) in files.iter().enumerate() {
             out.extend_from_slice(format!("d6:lengthi{}e4:pathl", data.len()).as_bytes());
             path.iter().for_each(|part| text(&mut out, part));
             out.extend_from_slice(b"ee");
+            payload.extend_from_slice(data);
+            let padding = payload.len().next_multiple_of(PIECE) - payload.len();
+            if index + 1 < files.len() {
+                out.extend_from_slice(format!("d4:attr1:p6:lengthi{padding}e4:pathl").as_bytes());
+                text(&mut out, ".pad");
+                text(&mut out, &format!("{index}"));
+                out.extend_from_slice(b"ee");
+                payload.resize(payload.len() + padding, 0);
+            }
         }
+        let hashes = payload
+            .chunks(PIECE)
+            .flat_map(Sha1::digest)
+            .collect::<Vec<_>>();
         out.extend_from_slice(b"e4:name");
         text(&mut out, name);
-        out.extend_from_slice(b"12:piece lengthi16384e6:pieces20:");
-        out.extend_from_slice(&digest);
+        out.extend_from_slice(
+            format!("12:piece lengthi{PIECE}e6:pieces{}:", hashes.len()).as_bytes(),
+        );
+        out.extend_from_slice(&hashes);
         out.extend_from_slice(b"ee");
         out
     }
@@ -3050,11 +3066,17 @@ mod tests {
         let releases: [(&str, [PayloadFile; 2]); 2] = [
             (
                 "First.Release",
-                [(&["info.nfo"], b"first"), (&["Subs", "en.srt"], b"one")],
+                [
+                    (&["info.nfo"], b"first"),
+                    (&["Subs", "en.srt"], &[1; 40_000]),
+                ],
             ),
             (
                 "Second.Release",
-                [(&["info.nfo"], b"second"), (&["Subs", "en.srt"], b"two")],
+                [
+                    (&["info.nfo"], b"second"),
+                    (&["Subs", "en.srt"], &[2; 40_000]),
+                ],
             ),
         ];
 
@@ -3110,8 +3132,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn multi_file_managed_seed_finishes_and_is_copied_into_its_job() {
         let tmp = tempfile::tempdir().unwrap();
-        let files: [PayloadFile; 2] =
-            [(&["movie.mkv"], b"feature"), (&["Subs", "en.srt"], b"text")];
+        let files: [PayloadFile; 2] = [
+            (&["movie.mkv"], b"feature"),
+            (&["Subs", "en.srt"], &[3; 40_000]),
+        ];
         let (first_run, engine) = service(&tmp).await;
         let accepted = first_run
             .admit_raw(

@@ -641,6 +641,7 @@ pub struct TorrentAddConfig {
     pub paused: bool,
     pub overwrite: bool,
     pub initial_peers: Vec<SocketAddr>,
+    /// The engine's own indexes, which count padding files.
     pub only_files: Option<Vec<usize>>,
     pub preferred_id: Option<usize>,
     /// Payload root this torrent belongs to; the session's root when absent.
@@ -1177,6 +1178,31 @@ pub struct EngineIdentity {
     pub info_hash_v1: String,
 }
 
+/// Translate content file indexes, which skip padding files, into the engine's.
+fn engine_file_indexes(bytes: &[u8], selected: &[usize]) -> Result<Vec<usize>, TorrentError> {
+    let meta =
+        librqbit::torrent_from_bytes::<librqbit::ByteBuf<'_>>(bytes).map_err(engine_error)?;
+    let content = meta
+        .info
+        .iter_file_details()
+        .map_err(engine_error)?
+        .enumerate()
+        .filter(|(_, file)| !file.attrs().padding)
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    selected
+        .iter()
+        .map(|&index| {
+            content
+                .get(index)
+                .copied()
+                .ok_or(TorrentError::InvalidMetainfoGeometry(
+                    "a selected file is not in the torrent",
+                ))
+        })
+        .collect()
+}
+
 /// One queue-authorized engine restore descriptor. Metainfo is supplied by
 /// nzbd's durable state boundary; rqbit's persistence file is never enumerated
 /// as an admission source.
@@ -1185,6 +1211,7 @@ pub struct RestoreDescriptor {
     pub metainfo: Vec<u8>,
     pub expected_info_hash_v1: String,
     pub preferred_id: Option<usize>,
+    /// Indexes into [`MetainfoDescriptor::files`], which has no padding files.
     pub selected_files: Option<Vec<usize>>,
     pub output_root: Option<PathBuf>,
     pub layout: PayloadLayout,
@@ -1310,6 +1337,10 @@ impl TorrentRegistry {
             {
                 return Err(TorrentError::DuplicateEngineIdentity);
             }
+            let only_files = descriptor
+                .selected_files
+                .map(|selected| engine_file_indexes(&descriptor.metainfo, &selected))
+                .transpose()?;
             let handle = self
                 .session
                 .add_metainfo(
@@ -1317,7 +1348,7 @@ impl TorrentRegistry {
                     TorrentAddConfig {
                         paused: true,
                         overwrite: true,
-                        only_files: descriptor.selected_files,
+                        only_files,
                         preferred_id: descriptor.preferred_id,
                         output_root: descriptor.output_root,
                         layout: descriptor.layout,

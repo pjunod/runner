@@ -18,6 +18,11 @@ second check of the same torrent. The check that ended last found its files
 already handed over and failed the torrent, and Runner did not send the start
 again. Such a start now waits until the check ends.
 
+After a restart, a torrent with padding files selected the wrong files. Runner
+numbers files without padding and the engine counts it, so the later files were
+left out: a finished torrent never became ready, and an unfinished one would
+have skipped them. The numbers are now translated.
+
 Files an earlier version left loose in the shared folder are not moved. Stop
 Runner and move them into `<torrent folder>/<torrent name>/` before the new
 version first starts, or the torrent downloads again.
