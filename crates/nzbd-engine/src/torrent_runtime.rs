@@ -365,13 +365,24 @@ pub fn reconcile_progress(job: &mut Job, progress: &TransferProgress) -> Reconci
     let Some(torrent) = torrent_mut(job) else {
         return ReconcileOutcome::default();
     };
-    // Only verified bytes are a trusted restart checkpoint. Keep the durable
-    // checkpoint monotonic: an engine may report zero while rechecking a
-    // restored payload, and regressing here would charge those local bytes to
-    // download quota a second time as verification catches back up.
-    let downloaded = torrent
-        .downloaded_bytes
-        .max(progress.verified_bytes.min(torrent.selected_bytes));
+    // Only verified bytes are a trusted restart checkpoint. An engine reports
+    // zero while it rechecks a restored payload, and regressing to that would
+    // charge those local bytes to download quota a second time. So a sample
+    // only raises the checkpoint until the engine has finished checking. After
+    // that its count is the fact, and a higher checkpoint is wrong. A ready
+    // payload keeps its proof until missing-file recovery revokes readiness.
+    let authoritative = progress.verified_settled && torrent.ready_at_unix.is_none();
+    let checkpoint = |recorded: u64, verified: u64| {
+        if authoritative {
+            verified
+        } else {
+            recorded.max(verified)
+        }
+    };
+    let downloaded = checkpoint(
+        torrent.downloaded_bytes,
+        progress.verified_bytes.min(torrent.selected_bytes),
+    );
     let uploaded = torrent.uploaded_bytes.max(progress.uploaded_bytes);
     let activity = match (torrent.last_activity_unix, progress.last_activity_unix) {
         (Some(old), Some(new)) => Some(old.max(new)),
@@ -379,11 +390,9 @@ pub fn reconcile_progress(job: &mut Job, progress: &TransferProgress) -> Reconci
     };
     let mut files_changed = false;
     for (file, verified) in torrent.files.iter_mut().zip(&progress.file_progress_bytes) {
-        let verified = (*verified).min(file.length);
-        if verified > file.downloaded_bytes {
-            file.downloaded_bytes = verified;
-            files_changed = true;
-        }
+        let verified = checkpoint(file.downloaded_bytes, (*verified).min(file.length));
+        files_changed |= verified != file.downloaded_bytes;
+        file.downloaded_bytes = verified;
     }
     let changed = torrent.downloaded_bytes != downloaded
         || torrent.uploaded_bytes != uploaded
@@ -1131,6 +1140,7 @@ mod tests {
         let progress = TransferProgress {
             downloaded_bytes: 1,
             verified_bytes: 1,
+            verified_settled: true,
             file_progress_bytes: vec![1, 0],
             uploaded_bytes: 7,
             download_bps: 900,
@@ -1266,6 +1276,42 @@ mod tests {
         );
         assert!(!plan.requests[0].force_recheck);
         assert_eq!(plan.requests[0].trusted_downloaded_bytes, 64);
+    }
+
+    #[test]
+    fn settled_count_corrects_an_inflated_checkpoint_but_not_a_ready_payload() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let mut record = job(10, hash, JobStatus::Downloading);
+        let torrent = record.torrent.as_mut().unwrap();
+        torrent.selected_bytes = 100;
+        torrent.downloaded_bytes = 93;
+        torrent.files[0].length = 100;
+        torrent.files[0].downloaded_bytes = 93;
+        let recorded = |record: &Job| {
+            let torrent = record.torrent.as_ref().unwrap();
+            (torrent.downloaded_bytes, torrent.files[0].downloaded_bytes)
+        };
+        let sample = |verified_settled| TransferProgress {
+            verified_bytes: 1,
+            verified_settled,
+            file_progress_bytes: vec![1],
+            ..Default::default()
+        };
+
+        assert!(!reconcile_progress(&mut record, &sample(false)).durable_changed);
+        assert_eq!(
+            recorded(&record),
+            (93, 93),
+            "a check in progress proves nothing"
+        );
+
+        record.torrent.as_mut().unwrap().ready_at_unix = Some(5);
+        assert!(!reconcile_progress(&mut record, &sample(true)).durable_changed);
+        assert_eq!(recorded(&record), (93, 93));
+
+        record.torrent.as_mut().unwrap().ready_at_unix = None;
+        assert!(reconcile_progress(&mut record, &sample(true)).durable_changed);
+        assert_eq!(recorded(&record), (1, 1));
     }
 
     #[test]

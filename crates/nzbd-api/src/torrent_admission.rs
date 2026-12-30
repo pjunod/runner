@@ -2038,8 +2038,12 @@ async fn publish_backend_state(
                 .saturating_add(stats.uploaded_bytes.saturating_sub(origin));
             let progressed = stats.progress_bytes > association.last_engine_progress
                 || stats.uploaded_bytes > association.last_engine_uploaded;
-            association.last_engine_progress =
-                association.last_engine_progress.max(stats.progress_bytes);
+            let verified_settled = stats.progress_is_settled();
+            association.last_engine_progress = if verified_settled {
+                stats.progress_bytes
+            } else {
+                association.last_engine_progress.max(stats.progress_bytes)
+            };
             association.last_engine_uploaded =
                 association.last_engine_uploaded.max(stats.uploaded_bytes);
             if stats.error.is_none() {
@@ -2050,6 +2054,7 @@ async fn publish_backend_state(
             let progress = nzbd_engine::backend::TransferProgress {
                 downloaded_bytes: stats.progress_bytes,
                 verified_bytes: stats.progress_bytes,
+                verified_settled,
                 file_progress_bytes: association
                     .files
                     .iter()

@@ -2458,11 +2458,17 @@ fn project_stats_snapshot(
             )
         })
         .unwrap_or_default();
-    let eta_seconds = (download_bps > 0 && stats.progress_bytes < stats.total_bytes)
-        .then(|| (stats.total_bytes - stats.progress_bytes).div_ceil(download_bps));
+    // While it initializes, rqbit reuses this field for how far its disk scan
+    // has read, counting pieces that are missing. Nothing is verified yet.
+    let progress_bytes = match phase {
+        TorrentPhase::Initializing => 0,
+        _ => stats.progress_bytes,
+    };
+    let eta_seconds = (download_bps > 0 && progress_bytes < stats.total_bytes)
+        .then(|| (stats.total_bytes - progress_bytes).div_ceil(download_bps));
     TorrentStats {
         phase,
-        progress_bytes: stats.progress_bytes,
+        progress_bytes,
         uploaded_bytes: stats.uploaded_bytes,
         total_bytes: stats.total_bytes,
         file_progress_bytes: stats.file_progress,
@@ -2533,6 +2539,7 @@ pub enum TorrentDiscoveryState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TorrentStats {
     pub phase: TorrentPhase,
+    /// Hash-verified selected bytes. Zero until the engine's check finishes.
     pub progress_bytes: u64,
     pub uploaded_bytes: u64,
     pub total_bytes: u64,
@@ -2548,6 +2555,15 @@ pub struct TorrentStats {
     pub finished: bool,
     /// Redacted, control-character-free, and bounded to 2 KiB.
     pub error: Option<String>,
+}
+
+impl TorrentStats {
+    /// Whether `progress_bytes` is the engine's own piece count. It is not
+    /// while the engine checks or reports an error, or when a live engine has
+    /// no piece table and reports every count, the total included, as zero.
+    pub fn progress_is_settled(&self) -> bool {
+        matches!(self.phase, TorrentPhase::Live | TorrentPhase::Paused) && self.total_bytes > 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2672,6 +2688,37 @@ mod tests {
         assert_eq!(stats.peers.live, 7);
         assert_eq!(stats.peers.seen, 11);
         assert_eq!(stats.discovery, TorrentDiscoveryState::Unknown);
+    }
+
+    #[test]
+    fn disk_scan_position_is_never_reported_as_verified_progress() {
+        let project = |state, progress_bytes, total_bytes| {
+            project_stats_snapshot(
+                EngineTorrentStats {
+                    state,
+                    file_progress: Vec::new(),
+                    error: None,
+                    progress_bytes,
+                    uploaded_bytes: 0,
+                    total_bytes,
+                    finished: false,
+                    live: None,
+                },
+                Vec::new(),
+            )
+        };
+
+        let checking = project(TorrentStatsState::Initializing, 93, 100);
+        assert_eq!(checking.progress_bytes, 0);
+        assert!(!checking.progress_is_settled());
+
+        for state in [TorrentStatsState::Live, TorrentStatsState::Paused] {
+            let settled = project(state, 1, 100);
+            assert_eq!(settled.progress_bytes, 1);
+            assert!(settled.progress_is_settled());
+        }
+        assert!(!project(TorrentStatsState::Live, 0, 0).progress_is_settled());
+        assert!(!project(TorrentStatsState::Error, 0, 100).progress_is_settled());
     }
 
     #[test]
