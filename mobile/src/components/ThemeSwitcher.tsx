@@ -5,6 +5,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { APP_VERSION } from '../app-version';
 import {
   LAYOUT_OPTIONS,
+  marqueeTarget,
   PALETTE_OPTIONS,
   useDisplayPreferences,
   useTheme,
@@ -22,7 +23,6 @@ const APPEARANCE_OPTIONS: ReadonlyArray<{ id: ThemePreference; name: string }> =
 
 export function ThemeSwitcher({ compact = false }: { compact?: boolean }) {
   const theme = useTheme();
-  const styles = useMemo(() => makeStyles(theme), [theme]);
   const [open, setOpen] = useState(false);
   const {
     preference,
@@ -32,6 +32,8 @@ export function ThemeSwitcher({ compact = false }: { compact?: boolean }) {
     setLayout,
     setPalette,
   } = useDisplayPreferences();
+  const marquee = layout === 'marquee';
+  const styles = useMemo(() => makeStyles(theme, marquee), [theme, marquee]);
 
   return (
     <>
@@ -42,6 +44,7 @@ export function ThemeSwitcher({ compact = false }: { compact?: boolean }) {
         style={({ pressed }) => [
           styles.trigger,
           compact && styles.triggerCompact,
+          styles.target,
           pressed && styles.pressed,
         ]}
       >
@@ -54,11 +57,11 @@ export function ThemeSwitcher({ compact = false }: { compact?: boolean }) {
           <Pressable accessibilityLabel="Close display settings" accessibilityRole="button" onPress={() => setOpen(false)} style={StyleSheet.absoluteFill} />
           <SafeAreaView edges={['bottom', 'left', 'right']} style={styles.sheet}>
             <View style={styles.sheetHeader}>
-              <View>
+              <View style={marquee && styles.headingText}>
                 <Text style={styles.title}>Display</Text>
                 <Text style={styles.subtitle}>Layout, color scheme, and appearance are independent.</Text>
               </View>
-              <Pressable accessibilityRole="button" onPress={() => setOpen(false)} style={styles.doneButton}>
+              <Pressable accessibilityRole="button" onPress={() => setOpen(false)} style={[styles.doneButton, styles.target]}>
                 <Text style={styles.done}>Done</Text>
               </Pressable>
             </View>
@@ -150,6 +153,7 @@ function Choice({
       onPress={onPress}
       style={({ pressed }) => [
         styles.option,
+        styles.target,
         selected && styles.optionSelected,
         pressed && styles.pressed,
       ]}
@@ -159,8 +163,10 @@ function Choice({
   );
 }
 
-const makeStyles = (theme: Theme) =>
+const makeStyles = (theme: Theme, marquee = false) =>
   StyleSheet.create({
+    target: marquee ? marqueeTarget : {},
+    headingText: { flex: 1 },
     trigger: {
       minHeight: 38,
       paddingHorizontal: 11,

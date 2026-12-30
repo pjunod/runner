@@ -1,5 +1,17 @@
 # nzbd — Project Status
 
+## Runner mobile — Marquee touch targets — 2026-12-29
+
+Codex prepared the mobile change on `codex/marquee-native-targets-81f3`
+for E-81F3ED3D82. Independent review and mobile verification are pending.
+
+The coordinator measured 36 pt on iOS and 36 dp on Android for Display
+choices. With the Marquee layout active, the picker, shared action buttons,
+priority chips and tabs reserve at least 48 by 48 logical units. Sheet titles
+wrap beside Done and Close, and the Add form can scroll on short screens.
+The regression opens Display and switches layouts with the Marquee palette
+active to check that each layout gets its own sizing.
+
 ## Rename journals of finished downloads are removed — 2026-12-28 (no version bump)
 
 Each owned rename journals its source's whole manifest, and nothing ever removed

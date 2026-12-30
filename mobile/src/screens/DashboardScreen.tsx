@@ -1,6 +1,6 @@
 import * as DocumentPicker from 'expo-document-picker';
 import { File } from 'expo-file-system';
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   Alert,
   Modal,
@@ -47,7 +47,7 @@ import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useNzbd } from '../hooks/useNzbd';
 import { QueueSectionKey, sectionQueueJobs, sectionTotals, isPostProcessingSection } from '../queueSections';
 import { DOWNLOAD_PRIORITIES, downloadPriorityLabel } from '../priority';
-import { Theme, useDisplayPreferences, useLayout, useTheme } from '../theme';
+import { marqueeTarget, Theme, useDisplayPreferences, useLayout, useTheme } from '../theme';
 import { STATUS_VOCABULARY, jobStatusKind, statusKindColor } from '../statusVocabulary';
 import { useCollapsedSections } from '../storage/queuePreferences';
 import { SeedPolicyEditor } from '../components/SeedPolicyEditor';
@@ -1144,115 +1144,126 @@ function AddNzbModal({
     }
   };
 
+  // Keep Close visible while taller priority rows and the submit button scroll.
+  const marquee = useLayout() === 'marquee';
+  const Form = marquee ? ScrollView : Fragment;
+  const formProps = marquee ? {
+    style: styles.modalScroll,
+    contentContainerStyle: styles.modalContent,
+    keyboardShouldPersistTaps: 'handled' as const,
+  } : {};
+
   return (
     <Modal animationType="slide" onRequestClose={onClose} transparent visible={open}>
       <View style={styles.modalBackdrop}>
         <SafeAreaView style={styles.modalCard} edges={['bottom']}>
           <View style={styles.modalHandle} />
           <View style={styles.modalHeading}>
-            <View>
+            <View style={marquee && styles.modalHeadingText}>
               <Text style={styles.eyebrow}>NEW DOWNLOAD</Text>
               <Text style={styles.modalTitle}>Add a download</Text>
             </View>
             <ActionButton compact disabled={busy} label="Close" onPress={onClose} variant="ghost" />
           </View>
 
-          <Pressable
-            accessibilityRole="button"
-            disabled={busy}
-            onPress={() => void pick()}
-            style={styles.filePicker}
-          >
-            <Text style={styles.filePickerTitle}>{asset ? asset.name : 'Choose NZB or torrent file'}</Text>
-            <Text style={styles.filePickerMeta}>
-              {asset
-                ? asset.size
-                  ? formatBytes(asset.size)
-                  : 'Ready to upload'
-                : 'iCloud Drive, On My iPhone/iPad, or an Android document provider'}
-            </Text>
-          </Pressable>
-
-          <Text style={styles.inputLabel}>Magnet or torrent URL</Text>
-          <TextInput
-            autoCapitalize="none"
-            autoCorrect={false}
-            editable={!busy}
-            multiline
-            onChangeText={(value) => {
-              setTorrentSource(value);
-              if (value.trim()) setAsset(null);
-            }}
-            placeholder="magnet:?xt=urn:btih:… or https://…/file.torrent"
-            placeholderTextColor={theme.textMuted}
-            style={styles.input}
-            value={torrentSource}
-          />
-
-          <Text style={styles.inputLabel}>Display name</Text>
-          <TextInput
-            editable={!busy}
-            onChangeText={setName}
-            placeholder="Taken from the NZB filename"
-            placeholderTextColor={theme.textMuted}
-            style={styles.input}
-            value={name}
-          />
-          <Text style={styles.inputLabel}>Category</Text>
-          <TextInput
-            autoCapitalize="none"
-            editable={!busy}
-            onChangeText={setCategory}
-            placeholder="movies, tv, music…"
-            placeholderTextColor={theme.textMuted}
-            style={styles.input}
-            value={category}
-          />
-
-          <Text style={styles.inputLabel}>Priority</Text>
-          <View style={styles.priorityRow}>
-            {DOWNLOAD_PRIORITIES.map(({ value, label }) => (
-              <PriorityChip
-                busy={busy}
-                key={value}
-                label={label}
-                onPress={() => setPriority(value)}
-                selected={priority === value}
-                styles={styles}
-              />
-            ))}
-          </View>
-          {priority >= 900 ? (
-            <Text style={styles.priorityHint}>Force can download through queue pauses and quota holds.</Text>
-          ) : null}
-
-          <View style={styles.switchRow}>
-            <View style={styles.switchText}>
-              <Text style={styles.switchTitle}>Add paused</Text>
-              <Text style={styles.switchHint}>The job waits until you resume it.</Text>
-            </View>
-            <Switch
+          <Form {...formProps}>
+            <Pressable
+              accessibilityRole="button"
               disabled={busy}
-              onValueChange={setPaused}
-              trackColor={{ false: theme.border, true: theme.accent }}
-              value={paused}
-            />
-          </View>
-
-          {error ? (
-            <View style={styles.modalError}>
-              <Text accessibilityLiveRegion="polite" style={styles.errorText}>
-                {error}
+              onPress={() => void pick()}
+              style={styles.filePicker}
+            >
+              <Text style={styles.filePickerTitle}>{asset ? asset.name : 'Choose NZB or torrent file'}</Text>
+              <Text style={styles.filePickerMeta}>
+                {asset
+                  ? asset.size
+                    ? formatBytes(asset.size)
+                    : 'Ready to upload'
+                  : 'iCloud Drive, On My iPhone/iPad, or an Android document provider'}
               </Text>
+            </Pressable>
+
+            <Text style={styles.inputLabel}>Magnet or torrent URL</Text>
+            <TextInput
+              autoCapitalize="none"
+              autoCorrect={false}
+              editable={!busy}
+              multiline
+              onChangeText={(value) => {
+                setTorrentSource(value);
+                if (value.trim()) setAsset(null);
+              }}
+              placeholder="magnet:?xt=urn:btih:… or https://…/file.torrent"
+              placeholderTextColor={theme.textMuted}
+              style={styles.input}
+              value={torrentSource}
+            />
+
+            <Text style={styles.inputLabel}>Display name</Text>
+            <TextInput
+              editable={!busy}
+              onChangeText={setName}
+              placeholder="Taken from the NZB filename"
+              placeholderTextColor={theme.textMuted}
+              style={styles.input}
+              value={name}
+            />
+            <Text style={styles.inputLabel}>Category</Text>
+            <TextInput
+              autoCapitalize="none"
+              editable={!busy}
+              onChangeText={setCategory}
+              placeholder="movies, tv, music…"
+              placeholderTextColor={theme.textMuted}
+              style={styles.input}
+              value={category}
+            />
+
+            <Text style={styles.inputLabel}>Priority</Text>
+            <View style={styles.priorityRow}>
+              {DOWNLOAD_PRIORITIES.map(({ value, label }) => (
+                <PriorityChip
+                  busy={busy}
+                  key={value}
+                  label={label}
+                  onPress={() => setPriority(value)}
+                  selected={priority === value}
+                  styles={styles}
+                />
+              ))}
             </View>
-          ) : null}
-          <ActionButton
-            disabled={!asset && !torrentSource.trim()}
-            label="Add to queue"
-            loading={busy}
-            onPress={() => void submit()}
-            variant="primary"
-          />
+            {priority >= 900 ? (
+              <Text style={styles.priorityHint}>Force can download through queue pauses and quota holds.</Text>
+            ) : null}
+
+            <View style={styles.switchRow}>
+              <View style={styles.switchText}>
+                <Text style={styles.switchTitle}>Add paused</Text>
+                <Text style={styles.switchHint}>The job waits until you resume it.</Text>
+              </View>
+              <Switch
+                disabled={busy}
+                onValueChange={setPaused}
+                trackColor={{ false: theme.border, true: theme.accent }}
+                value={paused}
+              />
+            </View>
+
+            {error ? (
+              <View style={styles.modalError}>
+                <Text accessibilityLiveRegion="polite" style={styles.errorText}>
+                  {error}
+                </Text>
+              </View>
+            ) : null}
+            <ActionButton
+              disabled={!asset && !torrentSource.trim()}
+              label="Add to queue"
+              loading={busy}
+              onPress={() => void submit()}
+              variant="primary"
+            />
+          </Form>
         </SafeAreaView>
       </View>
     </Modal>
@@ -1272,13 +1283,14 @@ function PriorityChip({
   selected: boolean;
   styles: ReturnType<typeof makeStyles>;
 }) {
+  const marquee = useLayout() === 'marquee';
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityState={{ selected }}
       disabled={busy}
       onPress={onPress}
-      style={[styles.priorityChip, selected && styles.priorityChipSelected]}
+      style={[styles.priorityChip, marquee && marqueeTarget, selected && styles.priorityChipSelected]}
     >
       <Text style={[styles.priorityChipText, selected && styles.priorityChipTextSelected]}>
         {label}
@@ -1433,7 +1445,7 @@ export const makeStyles = (theme: Theme) =>
       elevation: 8,
     },
     tabsMarqueeTop: { alignSelf: 'center', minWidth: 360, marginTop: 10, marginBottom: 6 },
-    tabMarquee: { flex: 1, minWidth: 0, minHeight: 48, borderRadius: 999 },
+    tabMarquee: { flex: 1, ...marqueeTarget, borderRadius: 999 },
     tabSelectedMarquee: { backgroundColor: theme.panelAlt },
     tabTextMarquee: { fontSize: 13, fontWeight: '500' },
     tabTextSelectedMarquee: { color: theme.accentText ?? theme.accent, fontWeight: '600' },
@@ -1744,6 +1756,9 @@ export const makeStyles = (theme: Theme) =>
       backgroundColor: theme.panel,
       gap: 12,
     },
+    modalScroll: { flexShrink: 1 },
+    modalContent: { gap: 12 },
+    modalHeadingText: { flex: 1 },
     modalHandle: { width: 38, height: 4, borderRadius: 2, backgroundColor: theme.border, alignSelf: 'center' },
     modalHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
     modalTitle: { color: theme.text, fontSize: 25, fontWeight: '800', letterSpacing: -0.4 },

@@ -1,7 +1,8 @@
 import React from 'react';
-import { StyleSheet, Text } from 'react-native';
+import { Pressable, StyleSheet, Text } from 'react-native';
 import { DashboardScreen, JobCard, makeStyles } from '../src/screens/DashboardScreen';
 import { ActionButton } from '../src/components/ActionButton';
+import { ThemeSwitcher } from '../src/components/ThemeSwitcher';
 import { useNzbd } from '../src/hooks/useNzbd';
 import { LayoutPreference, resolveTheme } from '../src/theme';
 import { JobSummary } from '../src/api/types';
@@ -80,6 +81,30 @@ async function renderDashboard() {
   await act(async () => { tree = create(<DashboardScreen {...props} />); });
 }
 
+test('the open Display picker follows layout changes with the Marquee palette active', async () => {
+  await act(async () => { tree = create(<ThemeSwitcher compact />); });
+  const trigger = () => tree.root.findByProps({ accessibilityLabel: 'Display settings' });
+  await act(async () => trigger().props.onPress());
+
+  for (const layout of ['classic', 'marquee', 'plex', 'theater'] as const) {
+    mockLayout = layout;
+    await act(async () => tree.update(<ThemeSwitcher compact />));
+    const buttons = tree.root.findAllByType(Pressable);
+    const choices = buttons.filter((button: any) => button.props.accessibilityState?.selected !== undefined);
+    const done = buttons.find((button: any) => button.findAllByType(Text).some((t: any) => t.props.children === 'Done'));
+    expect(choices.length).toBeGreaterThan(0);
+    if (layout === 'marquee') {
+      for (const button of [trigger(), done, ...choices]) {
+        expect(flat(button.props.style)).toMatchObject({ minWidth: 48, minHeight: 48 });
+      }
+    } else {
+      expect(flat(trigger().props.style).minHeight).toBe(34);
+      expect(flat(done.props.style).minHeight).toBe(38);
+      for (const choice of choices) expect(flat(choice.props.style).minHeight).toBe(36);
+    }
+  }
+});
+
 test('on a phone the Marquee tab bar is a floating pill below the content, with 48 pt tabs', async () => {
   mockLayout = 'marquee';
   await renderDashboard();
@@ -91,7 +116,7 @@ test('on a phone the Marquee tab bar is a floating pill below the content, with 
   expect(order[order.length - 1].props.accessibilityRole).toBe('tablist');
   const tabs = tablist.findAll((n: any) => n.props.accessibilityRole === 'tab' && typeof n.props.onPress === 'function');
   expect(tabs).toHaveLength(3);
-  for (const tab of tabs) expect(flat(tab.props.style).minHeight).toBeGreaterThanOrEqual(44);
+  for (const tab of tabs) expect(flat(tab.props.style)).toMatchObject({ minWidth: 48, minHeight: 48 });
   const selected = tabs.find((tab: any) => tab.props.accessibilityState.selected);
   expect(flat(selected.props.style).backgroundColor).toBe(theme.panelAlt);
   expect(flat(selected.findByType(Text).props.style).color).toBe('#A5A8FF');
@@ -105,7 +130,7 @@ test('the default layout keeps its top tab strip', async () => {
   expect(order[0].props.accessibilityRole).toBe('tablist');
 });
 
-test('under Marquee a full-size primary button spans the width; compact and secondary buttons do not change', async () => {
+test('Marquee raises action targets and stretches only the full-size primary button', async () => {
   mockLayout = 'marquee';
   await act(async () => { tree = create(<>
     <ActionButton label="Primary" onPress={jest.fn()} variant="primary" />
@@ -114,8 +139,10 @@ test('under Marquee a full-size primary button spans the width; compact and seco
   </>); });
   const style = (label: string) => flat(tree.root.find((n: any) => n.props?.accessibilityLabel === label && typeof n.props?.onPress === 'function').props.style);
   expect(style('Primary')).toMatchObject({ alignSelf: 'stretch', minHeight: 48, borderRadius: 8, backgroundColor: theme.accent });
-  expect(style('Compact').alignSelf).toBeUndefined();
-  expect(style('Secondary').alignSelf).toBeUndefined();
+  for (const label of ['Compact', 'Secondary']) {
+    expect(style(label)).toMatchObject({ minWidth: 48, minHeight: 48 });
+    expect(style(label).alignSelf).toBeUndefined();
+  }
   await act(async () => tree.unmount());
   mockLayout = 'classic';
   await act(async () => { tree = create(<ActionButton label="Primary" onPress={jest.fn()} variant="primary" />); });

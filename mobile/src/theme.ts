@@ -40,6 +40,9 @@ export type PalettePreference =
   | 'copper'
   | 'marquee';
 
+// UI design reference §2. Reserve the larger platform minimum in the layout.
+export const marqueeTarget = { minWidth: 48, minHeight: 48 } as const;
+
 export const LAYOUT_OPTIONS: ReadonlyArray<{ id: LayoutPreference; name: string }> = [
   { id: 'classic', name: 'Classic' },
   { id: 'plex', name: 'Plex' },
