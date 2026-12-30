@@ -78,6 +78,7 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
   const { width } = useWindowDimensions();
   const wide = width >= 820;
   const [addOpen, setAddOpen] = useState(false);
+  const displayVisibility = useState(false);
   const [expanded, setExpanded] = useState<number | null>(null);
   const [seedEditor, setSeedEditor] = useState<number | null>(null);
   const [seedExplanation, setSeedExplanation] = useState<string | null>(null);
@@ -274,7 +275,7 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
           </View>
         </View>
         <View style={styles.headerActions}>
-          <ThemeSwitcher compact />
+          <ThemeSwitcher compact visibility={displayVisibility} />
           {activeSection === 'queue' ? (
             QUEUE_LANES.map(({ lane, name }) => {
               const paused = !!status && lanePaused(status, lane);
@@ -296,7 +297,12 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
           <ActionButton compact label="Server" onPress={onEditConnection} variant="ghost" />
         </View>
       </View>
-
+    </>
+  );
+  // A refresh can clear an action error before someone at the bottom of the
+  // queue could scroll back. Show feedback outside the moving job list.
+  const feedback = (
+    <>
       {error ? (
         <View style={styles.errorBanner}>
           <Text accessibilityLiveRegion="polite" style={styles.errorText}>
@@ -319,9 +325,9 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
           </Text>
         </Pressable>
       ) : null}
-      {activeSection === 'queue' && status ? <GuardBanner status={status} styles={styles} /> : null}
     </>
   );
+  const guard = activeSection === 'queue' && status ? <GuardBanner status={status} styles={styles} /> : null;
   const overview = activeSection === 'queue' && status ? (
     <View style={styles.overviewDock}>
       <Overview status={status} storageIo={storageIo ?? noStorageIo} styles={styles} wide={wide} />
@@ -341,6 +347,8 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
           setSeedEditor(null);
         }} /> : null}
       {!scrollHeader && header}
+      {feedback}
+      {!scrollHeader && guard}
       {!bottomTabs ? sectionTabs : null}
       {!scrollHeader && overview}
 
@@ -357,6 +365,7 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
           style={styles.queueScroll}
         >
           {marquee && header}
+          {marquee && guard}
           {marquee && overview}
           <QueueContent {...contentProps}>
             <View style={[styles.dashboard, wide && styles.dashboardWide]}>

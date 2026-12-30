@@ -132,6 +132,19 @@ function highPriorityButton(container: any) {
   return buttons.find((button: any) => button.findByType(Text).props.children === 'High');
 }
 
+test('Display stays open when the queue header moves into and out of Marquee', async () => {
+  await renderDashboard();
+  const dashboard = tree.root.findByType(DashboardScreen);
+  const props = dashboard.props;
+  await act(async () => tree.root.findByProps({ accessibilityLabel: 'Display settings' }).props.onPress());
+  for (const layout of ['marquee', 'classic'] as const) {
+    mockLayout = layout;
+    await act(async () => tree.update(<DashboardScreen {...props} />));
+    expect(tree.root.findAllByType(Modal).some((modal: any) => modal.props.visible &&
+      modal.findAllByProps({ accessibilityLabel: 'Close display settings' }).length)).toBe(true);
+  }
+});
+
 test('Marquee scrolls both lanes, volume rows and expanded job controls together', async () => {
   mockLayout = 'marquee';
   const setJobPriority = jest.fn();
@@ -143,7 +156,7 @@ test('Marquee scrolls both lanes, volume rows and expanded job controls together
     download_rate_bps: 0, remaining_bytes: 600, jobs_downloading: 1, jobs_queued: 0,
   };
   jest.spyOn(NzbdClient.prototype, 'getFailureKeep').mockResolvedValue({ available: false, keep: false });
-  await renderDashboard({ snapshot: { jobs: [job(1, 'downloading', { priority: 0 })], status }, setJobPriority });
+  await renderDashboard({ snapshot: { jobs: [job(1, 'downloading', { priority: 0 })], status }, setJobPriority, error: 'Action failed' });
 
   const queue = tree.root.findByType(ScrollView);
   expect(tree.root.findAllByType(ScrollView)).toHaveLength(1);
@@ -152,6 +165,8 @@ test('Marquee scrolls both lanes, volume rows and expanded job controls together
     expect(queue.findByProps({ accessibilityLabel: label }).props.disabled).toBeFalsy();
   }
   const texts = queue.findAllByType(Text).map((t: any) => t.props.children);
+  expect(texts).not.toContain('Action failed');
+  expect(tree.root.findAllByType(Text).some((n: any) => n.props.children === 'Action failed')).toBe(true);
   expect(texts).toContain('Downloads are held because the configured quota was reached.');
   for (const volume of storage) expect(texts).toContain(volume.path);
 
@@ -160,6 +175,8 @@ test('Marquee scrolls both lanes, volume rows and expanded job controls together
   const high = highPriorityButton(queue);
   await act(async () => high.props.onPress());
   expect(setJobPriority).toHaveBeenCalledWith(1, 50);
+  expect(queue.findAllByProps({ accessibilityLabel: 'Dismiss message' })).toHaveLength(0);
+  expect(tree.root.findByProps({ accessibilityLabel: 'Dismiss message' })).toBeDefined();
   expect(queue.findByProps({ accessibilityLabel: 'Pause' })).toBeDefined();
 });
 

@@ -21,9 +21,15 @@ const APPEARANCE_OPTIONS: ReadonlyArray<{ id: ThemePreference; name: string }> =
   { id: 'dark', name: 'Dark' },
 ];
 
-export function ThemeSwitcher({ compact = false }: { compact?: boolean }) {
+// The dashboard's trigger moves between fixed and scrolling containers
+// when a layout changes. Its screen owns the open sheet across that move.
+export function ThemeSwitcher({ compact = false, visibility }: {
+  compact?: boolean;
+  visibility?: [boolean, (open: boolean) => void];
+}) {
   const theme = useTheme();
-  const [open, setOpen] = useState(false);
+  const localVisibility = useState(false);
+  const [open, setOpen] = visibility ?? localVisibility;
   const {
     preference,
     layout,
