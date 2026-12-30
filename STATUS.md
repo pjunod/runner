@@ -1,5 +1,20 @@
 # nzbd — Project Status
 
+## Torrents under a symlinked folder finish — 2026-12-30 (no version bump)
+
+With a torrent folder that is a link, or is below one, a finished torrent never
+became ready. The torrent engine reports payload paths with links resolved,
+while the queue compared them with the folder as configured and dropped the
+report. Deleting such a torrent with its data would have been refused for the
+same reason.
+
+The queue now also knows each torrent folder with its links resolved, which it
+works out once at startup, as the torrent engine does. The check that keeps a
+payload inside its folder is unchanged, so a path that leaves it through `..`
+or a link is still refused. A link that is pointed elsewhere while Runner runs
+takes effect at the next start. Restart recovery already compared resolved
+folders.
+
 ## Torrents recover from an engine error — 2026-12-30 (no version bump)
 
 A torrent whose engine state became an error, for example on a full disk, was

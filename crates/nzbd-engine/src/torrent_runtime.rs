@@ -681,6 +681,32 @@ pub fn payload_is_within_root(path: &Path, root: &Path) -> bool {
     }
 }
 
+/// Resolve the links in configured payload roots, because
+/// [`payload_is_within_root`] first compares names and payload paths arrive
+/// resolved. A root that does not exist yet is resolved up to its nearest
+/// existing parent; one that cannot be read is left out.
+pub(crate) fn resolve_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots.iter().filter_map(|root| resolve_root(root)).collect()
+}
+
+fn resolve_root(root: &Path) -> Option<PathBuf> {
+    let mut existing = root;
+    let mut missing = Vec::new();
+    loop {
+        match existing.canonicalize() {
+            Ok(mut resolved) => {
+                resolved.extend(missing.iter().rev());
+                return Some(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(existing.file_name()?);
+                existing = existing.parent()?;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 fn normalize_absolute(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
@@ -1606,6 +1632,48 @@ mod tests {
 
         assert!(plan.requests.is_empty());
         assert_eq!(plan.diagnostics, vec![RestoreDiagnostic::UnsafePayloadRoot]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_roots_accept_a_linked_folder_and_still_refuse_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let volume = base.join("volume");
+        let outside = base.join("outside");
+        std::fs::create_dir(&volume).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        symlink(&volume, base.join("link")).unwrap();
+        // The folder is created after its link is resolved, as on a first
+        // start.
+        let roots = resolve_roots(&[base.join("link/films")]);
+        assert_eq!(roots, vec![volume.join("films")]);
+        let films = volume.join("films");
+        std::fs::create_dir_all(films.join("release")).unwrap();
+        symlink(&outside, films.join("redirect")).unwrap();
+
+        assert_eq!(
+            validate_removal_payload(&films.join("release"), &[], &roots),
+            Ok(())
+        );
+        for escape in [
+            films.join("redirect"),
+            films.join("redirect/not-created-yet"),
+            films.join("../sibling"),
+            films.join("release/../../../outside"),
+            volume.join("films-2"),
+            volume.clone(),
+            outside,
+        ] {
+            assert_eq!(
+                validate_removal_payload(&escape, &[], &roots),
+                Err(RemovalRefusal::UnsafeRoot),
+                "{}",
+                escape.display()
+            );
+        }
     }
 
     #[cfg(unix)]
