@@ -158,8 +158,15 @@ test('Marquee scrolls both lanes, volume rows and expanded job controls together
     download_rate_bps: 0, remaining_bytes: 600, jobs_downloading: 1, jobs_queued: 0,
   };
   jest.spyOn(NzbdClient.prototype, 'getFailureKeep').mockResolvedValue({ available: false, keep: false });
-  await renderDashboard({ snapshot: { jobs: [job(1, 'downloading', { priority: 0 })], status }, setJobPriority, error: 'Action failed' });
+  const longName = 'A'.repeat(200);
+  await renderDashboard({ snapshot: { jobs: [
+    job(1, 'downloading', { priority: 0, name: longName }),
+    job(2, 'paused'),
+  ], status }, setJobPriority, error: 'Action failed' });
 
+  const paused = tree.root.findAllByType(Pressable).find((button: any) =>
+    button.props.accessibilityRole === 'button' && button.props.accessibilityLabel?.startsWith('Paused,'));
+  expect(flat(paused.props.style)).toMatchObject({ minWidth: 48, minHeight: 48 });
   const queue = tree.root.findByType(ScrollView);
   const error = tree.root.findByProps({ accessibilityLabel: 'View full messages' }).findByType(Text);
   expect(error.props.numberOfLines).toBe(1);
@@ -190,7 +197,7 @@ test('Marquee scrolls both lanes, volume rows and expanded job controls together
   const show = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
   await act(async () => details.props.onPress());
   expect(show).toHaveBeenCalledWith('Messages', expect.stringContaining('Action failed'));
-  expect(show).toHaveBeenCalledWith('Messages', expect.stringContaining('high priority'));
+  expect(show).toHaveBeenCalledWith('Messages', expect.stringContaining(longName + ' is now high priority.'));
   await act(async () => dismiss.props.onPress());
   expect(tree.root.findAllByProps({ accessibilityLabel: 'Dismiss message' })).toHaveLength(0);
   expect(queue.findByProps({ accessibilityLabel: 'Pause' })).toBeDefined();

@@ -436,7 +436,7 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
                             accessibilityLabel={`${definition.label}, ${sectionJobs.length} jobs${summary ? ', ' + summary : ''}`}
                             accessibilityState={definition.collapsible ? { expanded: !hidden } : undefined}
                             onPress={definition.collapsible ? () => toggleCollapsed(definition.key) : undefined}
-                            style={[styles.queueGroupHeading, definition.collapsible && { minHeight: 44 }]}>
+                            style={[styles.queueGroupHeading, definition.collapsible && (marquee ? marqueeTarget : { minHeight: 44 })]}>
                             {definition.collapsible ? <Text style={styles.queueGroupTitle}>{hidden ? '▸' : '▾'}</Text> : null}
                             <View style={[styles.queueGroupAccent, { backgroundColor: tone.accent }]} />
                             <Text style={styles.queueGroupTitle}>{definition.label}</Text>
