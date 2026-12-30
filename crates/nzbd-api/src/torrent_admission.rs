@@ -84,9 +84,29 @@ struct Association {
     uploaded_base: u64,
     engine_uploaded_origin: Option<u64>,
     last_engine_progress: u64,
+    last_engine_scanned: u64,
     last_engine_uploaded: u64,
     ready_emitted: bool,
     error_emitted: bool,
+}
+
+impl Association {
+    /// Record an engine sample and report whether any counter advanced. A
+    /// moving disk check counts, so a long one does not look idle and yield
+    /// its download slot.
+    fn advanced(&mut self, stats: &nzbd_torrent::TorrentStats) -> bool {
+        let advanced = stats.progress_bytes > self.last_engine_progress
+            || stats.scanned_bytes > self.last_engine_scanned
+            || stats.uploaded_bytes > self.last_engine_uploaded;
+        self.last_engine_progress = if stats.progress_is_settled() {
+            stats.progress_bytes
+        } else {
+            self.last_engine_progress.max(stats.progress_bytes)
+        };
+        self.last_engine_scanned = stats.scanned_bytes;
+        self.last_engine_uploaded = self.last_engine_uploaded.max(stats.uploaded_bytes);
+        advanced
+    }
 }
 
 struct AcquisitionWriter {
@@ -816,6 +836,7 @@ impl TorrentAdmissionService {
                         uploaded_base: torrent.uploaded_bytes,
                         engine_uploaded_origin: None,
                         last_engine_progress: torrent.downloaded_bytes,
+                        last_engine_scanned: 0,
                         last_engine_uploaded: 0,
                         ready_emitted: torrent.ready_at_unix.is_some(),
                         error_emitted: false,
@@ -1321,6 +1342,7 @@ impl TorrentAdmissionService {
                 uploaded_base: record.uploaded_bytes,
                 engine_uploaded_origin: None,
                 last_engine_progress: record.downloaded_bytes,
+                last_engine_scanned: 0,
                 last_engine_uploaded: 0,
                 ready_emitted: record.ready_at_unix.is_some(),
                 error_emitted: false,
@@ -2036,16 +2058,7 @@ async fn publish_backend_state(
             let uploaded_bytes = association
                 .uploaded_base
                 .saturating_add(stats.uploaded_bytes.saturating_sub(origin));
-            let progressed = stats.progress_bytes > association.last_engine_progress
-                || stats.uploaded_bytes > association.last_engine_uploaded;
-            let verified_settled = stats.progress_is_settled();
-            association.last_engine_progress = if verified_settled {
-                stats.progress_bytes
-            } else {
-                association.last_engine_progress.max(stats.progress_bytes)
-            };
-            association.last_engine_uploaded =
-                association.last_engine_uploaded.max(stats.uploaded_bytes);
+            let progressed = association.advanced(&stats);
             if stats.error.is_none() {
                 association.error_emitted = false;
             }
@@ -2054,7 +2067,7 @@ async fn publish_backend_state(
             let progress = nzbd_engine::backend::TransferProgress {
                 downloaded_bytes: stats.progress_bytes,
                 verified_bytes: stats.progress_bytes,
-                verified_settled,
+                verified_settled: stats.progress_is_settled(),
                 file_progress_bytes: association
                     .files
                     .iter()
@@ -3231,6 +3244,52 @@ mod tests {
         service.session.stop().await;
     }
 
+    #[test]
+    fn a_moving_disk_check_is_activity_but_a_stuck_one_is_not() {
+        let mut association = Association {
+            identity: nzbd_torrent::EngineIdentity {
+                id: 7,
+                info_hash_v1: "a".repeat(40),
+            },
+            applied_pause: None,
+            content_path: PathBuf::new(),
+            files: vec![],
+            uploaded_base: 0,
+            engine_uploaded_origin: None,
+            last_engine_progress: 50,
+            last_engine_scanned: 0,
+            last_engine_uploaded: 0,
+            ready_emitted: false,
+            error_emitted: false,
+        };
+        let sample = |phase, progress_bytes, scanned_bytes| nzbd_torrent::TorrentStats {
+            phase,
+            progress_bytes,
+            scanned_bytes,
+            uploaded_bytes: 0,
+            total_bytes: 100,
+            file_progress_bytes: vec![],
+            content_files: vec![],
+            download_bps: 0,
+            upload_bps: 0,
+            eta_seconds: None,
+            peers: Default::default(),
+            discovery: Default::default(),
+            finished: false,
+            error: None,
+        };
+        use nzbd_torrent::TorrentPhase::{Initializing, Live};
+
+        assert!(association.advanced(&sample(Initializing, 0, 10)));
+        assert!(!association.advanced(&sample(Initializing, 0, 10)));
+        assert!(association.advanced(&sample(Initializing, 0, 11)));
+        assert!(!association.advanced(&sample(Live, 1, 0)));
+        assert!(
+            association.advanced(&sample(Live, 2, 0)),
+            "real progress below the old checkpoint is activity"
+        );
+    }
+
     #[tokio::test]
     async fn backend_executor_pauses_and_resumes_once_per_state_change() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3260,6 +3319,7 @@ mod tests {
                 uploaded_base: 0,
                 engine_uploaded_origin: None,
                 last_engine_progress: 0,
+                last_engine_scanned: 0,
                 last_engine_uploaded: 0,
                 ready_emitted: false,
                 error_emitted: false,

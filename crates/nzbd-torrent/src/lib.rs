@@ -2460,15 +2460,16 @@ fn project_stats_snapshot(
         .unwrap_or_default();
     // While it initializes, rqbit reuses this field for how far its disk scan
     // has read, counting pieces that are missing. Nothing is verified yet.
-    let progress_bytes = match phase {
-        TorrentPhase::Initializing => 0,
-        _ => stats.progress_bytes,
+    let (progress_bytes, scanned_bytes) = match phase {
+        TorrentPhase::Initializing => (0, stats.progress_bytes),
+        _ => (stats.progress_bytes, 0),
     };
     let eta_seconds = (download_bps > 0 && progress_bytes < stats.total_bytes)
         .then(|| (stats.total_bytes - progress_bytes).div_ceil(download_bps));
     TorrentStats {
         phase,
         progress_bytes,
+        scanned_bytes,
         uploaded_bytes: stats.uploaded_bytes,
         total_bytes: stats.total_bytes,
         file_progress_bytes: stats.file_progress,
@@ -2541,6 +2542,9 @@ pub struct TorrentStats {
     pub phase: TorrentPhase,
     /// Hash-verified selected bytes. Zero until the engine's check finishes.
     pub progress_bytes: u64,
+    /// How far the engine's disk check has read, present or not. Evidence that
+    /// the check is moving, never of payload. Zero outside the check.
+    pub scanned_bytes: u64,
     pub uploaded_bytes: u64,
     pub total_bytes: u64,
     /// Engine-indexed progress retained for low-level diagnostics.
@@ -2709,12 +2713,12 @@ mod tests {
         };
 
         let checking = project(TorrentStatsState::Initializing, 93, 100);
-        assert_eq!(checking.progress_bytes, 0);
+        assert_eq!((checking.progress_bytes, checking.scanned_bytes), (0, 93));
         assert!(!checking.progress_is_settled());
 
         for state in [TorrentStatsState::Live, TorrentStatsState::Paused] {
             let settled = project(state, 1, 100);
-            assert_eq!(settled.progress_bytes, 1);
+            assert_eq!((settled.progress_bytes, settled.scanned_bytes), (1, 0));
             assert!(settled.progress_is_settled());
         }
         assert!(!project(TorrentStatsState::Live, 0, 0).progress_is_settled());

@@ -10,8 +10,9 @@ download usage and quota.
 
 The scan position is no longer reported as progress. Once the check finishes,
 the engine's count replaces the checkpoint of a torrent that is not yet ready,
-so records already inflated correct themselves. Usage totals already charged
-are not reduced.
+so records already inflated correct themselves. Their false bytes stay in the
+usage totals, and the real download is charged as it arrives. A moving disk
+check still counts as activity, so a long one keeps its download slot.
 
 ## Rename journals of finished downloads are removed — 2026-12-28 (no version bump)
 
