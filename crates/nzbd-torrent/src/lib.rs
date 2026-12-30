@@ -643,7 +643,33 @@ pub struct TorrentAddConfig {
     pub initial_peers: Vec<SocketAddr>,
     pub only_files: Option<Vec<usize>>,
     pub preferred_id: Option<usize>,
+    /// Payload root this torrent belongs to; the session's root when absent.
+    /// `layout` decides where below it the files go.
     pub output_root: Option<PathBuf>,
+    pub layout: PayloadLayout,
+}
+
+/// Where a torrent's files go below its payload root.
+///
+/// The engine writes to exactly the folder it is given, so every consumer of
+/// that folder must derive it from here: download, existing-path checks,
+/// restart recovery and the reported content path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PayloadLayout {
+    /// The root is shared with other torrents, so a multi-file payload gets a
+    /// folder named after the torrent.
+    #[default]
+    SharedRoot,
+    /// The root belongs to this torrent alone and holds its files directly.
+    PrivateRoot,
+}
+
+impl PayloadLayout {
+    /// The named folder, if this payload has one. `multi_file_name` is the
+    /// declared name of a multi-file payload and `None` for a single file.
+    fn named_folder<'a>(&self, multi_file_name: Option<&'a str>) -> Option<&'a str> {
+        multi_file_name.filter(|_| *self == Self::SharedRoot)
+    }
 }
 
 #[derive(Clone)]
@@ -678,7 +704,7 @@ impl TorrentSession {
         bytes: &[u8],
         output_root: &Path,
     ) -> Result<(), TorrentError> {
-        validate_existing_filesystem_paths(bytes, output_root)
+        validate_existing_filesystem_paths(bytes, output_root, PayloadLayout::SharedRoot)
     }
 
     /// Reject a magnet that cannot reach any implemented discovery source.
@@ -866,8 +892,6 @@ impl TorrentSession {
     ) -> Result<TorrentHandle, TorrentError> {
         normalize_initial_peers(&mut config.initial_peers)?;
         validate_metainfo_admission(&bytes, self.proxy_enabled, self.dht_enabled)?;
-        let output_root = config.output_root.as_deref().unwrap_or(&self.output_root);
-        validate_existing_filesystem_paths(&bytes, output_root)?;
         self.add_validated_metainfo(bytes.into(), config).await
     }
 
@@ -883,7 +907,7 @@ impl TorrentSession {
     ) -> Result<TorrentHandle, TorrentError> {
         normalize_initial_peers(&mut config.initial_peers)?;
         validate_metainfo_admission(&bytes, self.proxy_enabled, self.dht_enabled)?;
-        validate_existing_filesystem_paths(&bytes, &self.output_root)?;
+        validate_existing_filesystem_paths(&bytes, &self.output_root, PayloadLayout::SharedRoot)?;
         let mut options = managed_add_options(config);
         options.storage_factory = Some(storage_factory);
         self.add_validated_metainfo_with_options(bytes.into(), options)
@@ -899,8 +923,6 @@ impl TorrentSession {
         let resolved = self
             .resolve_validated_magnet(magnet, config.initial_peers.clone())
             .await?;
-        let output_root = config.output_root.as_deref().unwrap_or(&self.output_root);
-        validate_existing_filesystem_paths(resolved.torrent_bytes.as_ref(), output_root)?;
         extend_with_resolved_peers(&mut config.initial_peers, resolved.seen_peers);
         self.add_validated_metainfo(resolved.torrent_bytes, config)
             .await
@@ -984,8 +1006,12 @@ impl TorrentSession {
     async fn add_validated_metainfo(
         &self,
         bytes: bytes::Bytes,
-        config: TorrentAddConfig,
+        mut config: TorrentAddConfig,
     ) -> Result<TorrentHandle, TorrentError> {
+        let output_root = config.output_root.as_deref().unwrap_or(&self.output_root);
+        validate_existing_filesystem_paths(&bytes, output_root, config.layout)?;
+        let descriptor = inspect_metainfo(&bytes, self.proxy_enabled, self.dht_enabled)?;
+        config.output_root = Some(descriptor.output_folder(output_root, config.layout));
         self.add_validated_metainfo_with_options(bytes, managed_add_options(config))
             .await
     }
@@ -1050,8 +1076,30 @@ impl TorrentSession {
 pub struct MetainfoDescriptor {
     pub info_hash_v1: String,
     pub name: String,
+    /// The payload is a set of files rather than one file called `name`.
+    pub multi_file: bool,
     pub files: Vec<(PathBuf, u64)>,
     pub total_bytes: u64,
+}
+
+impl MetainfoDescriptor {
+    /// Folder the engine writes to; `files` are relative to it.
+    pub fn output_folder(&self, payload_root: &Path, layout: PayloadLayout) -> PathBuf {
+        match layout.named_folder(self.multi_file.then_some(self.name.as_str())) {
+            Some(name) => payload_root.join(name),
+            None => payload_root.to_path_buf(),
+        }
+    }
+
+    /// What the finished payload is: its folder, or the single file itself.
+    pub fn content_path(&self, payload_root: &Path, layout: PayloadLayout) -> PathBuf {
+        let folder = self.output_folder(payload_root, layout);
+        if self.multi_file {
+            folder
+        } else {
+            folder.join(&self.name)
+        }
+    }
 }
 
 pub type SelectedPayloadReader<'a> =
@@ -1110,6 +1158,7 @@ pub fn inspect_metainfo(
     Ok(MetainfoDescriptor {
         info_hash_v1: meta.info_hash.as_string(),
         name,
+        multi_file: meta.info.files.is_some(),
         files,
         total_bytes,
     })
@@ -1138,6 +1187,7 @@ pub struct RestoreDescriptor {
     pub preferred_id: Option<usize>,
     pub selected_files: Option<Vec<usize>>,
     pub output_root: Option<PathBuf>,
+    pub layout: PayloadLayout,
 }
 
 /// Owns all raw handles for one maintained session, indexed only by engine
@@ -1204,12 +1254,13 @@ impl TorrentRegistry {
             .is_some_and(|handle| handle.info_hash().as_string() == identity.info_hash_v1)
     }
 
-    /// Recover a lost add response only for the exact durable payload root.
+    /// Recover a lost add response only for the exact durable output
+    /// folder, as given by [`MetainfoDescriptor::output_folder`].
     /// Hash equality alone never binds another seed's backend handle.
     pub fn recover_committed(
         &mut self,
         hash: &str,
-        expected_root: &Path,
+        expected_folder: &Path,
     ) -> Result<Option<EngineIdentity>, TorrentError> {
         let id = TorrentIdOrHash::try_from(hash).map_err(engine_error)?;
         let Some(handle) = self.session.inner.get(id) else {
@@ -1221,7 +1272,7 @@ impl TorrentRegistry {
         let details = librqbit::Api::new(self.session.inner.clone(), None)
             .api_torrent_details(id)
             .map_err(engine_error)?;
-        if Path::new(&details.output_folder) != expected_root {
+        if Path::new(&details.output_folder) != expected_folder {
             return Err(TorrentError::DuplicateEngineIdentity);
         }
         let identity = EngineIdentity {
@@ -1269,6 +1320,7 @@ impl TorrentRegistry {
                         only_files: descriptor.selected_files,
                         preferred_id: descriptor.preferred_id,
                         output_root: descriptor.output_root,
+                        layout: descriptor.layout,
                         ..Default::default()
                     },
                 )
@@ -1729,6 +1781,7 @@ fn validate_metainfo_geometry<BufType: AsRef<[u8]>>(
 fn validate_existing_filesystem_paths(
     bytes: &[u8],
     output_root: &Path,
+    layout: PayloadLayout,
 ) -> Result<(), TorrentError> {
     let metainfo =
         librqbit::torrent_from_bytes::<librqbit::ByteBuf<'_>>(bytes).map_err(engine_error)?;
@@ -1743,10 +1796,11 @@ fn validate_existing_filesystem_paths(
             })
         })
         .transpose()?;
+    let named_folder = layout.named_folder(multi_file_root);
 
     for file in metainfo.info.iter_file_details().map_err(engine_error)? {
         let mut candidate = output_root.to_path_buf();
-        if let Some(root) = multi_file_root {
+        if let Some(root) = named_folder {
             candidate.push(root);
             if validate_existing_path(&candidate, ExistingPathKind::Directory)? {
                 continue;

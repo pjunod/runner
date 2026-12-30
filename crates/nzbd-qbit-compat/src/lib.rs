@@ -430,6 +430,10 @@ async fn torrent_files(State(state): State<QbitState>, Query(query): Query<HashQ
     let Some(job) = find_by_hash(&state.engine, &query.hash).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    // Clients resolve each name against `save_path`.
+    let Ok(folder) = state.torrent.payload_subfolder(&job).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
     let torrent = job.torrent.unwrap();
     let ready = torrent.ready_at_unix.is_some();
     Json(
@@ -440,7 +444,7 @@ async fn torrent_files(State(state): State<QbitState>, Query(query): Query<HashQ
             .map(|(index, file)| {
                 json!({
                     "index": index,
-                    "name": file.path,
+                    "name": folder.join(&file.path),
                     "size": file.length,
                     "progress": if file.length == 0 { 0.0 } else { file.downloaded_bytes as f64 / file.length as f64 },
                     "priority": if file.selected { 1 } else { 0 },
