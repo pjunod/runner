@@ -183,7 +183,8 @@ test('Marquee scrolls both lanes, volume rows and expanded job controls together
   expect(texts).toContain('Downloads are held because the configured quota was reached.');
   for (const volume of storage) expect(texts).toContain(volume.path);
 
-  const cardButton = queue.findByType(JobCard).findByType(Pressable);
+  const active = queue.findAllByType(JobCard).find((item: any) => item.props.job.id === 1);
+  const cardButton = active.findByType(Pressable);
   await act(async () => cardButton.props.onPress());
   const high = highPriorityButton(queue);
   await act(async () => high.props.onPress());
