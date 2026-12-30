@@ -1657,7 +1657,9 @@ impl Owner {
             }
 
             // Payload roots and lifecycle reconciliation are runtime work.
-            // Only state-volume metadata is touched before the owner exists.
+            // Only state-volume metadata is touched before the owner exists,
+            // besides resolving the links of enabled torrent folders, which
+            // the torrent session also does before the API is up.
             // Legacy phase-1 global journal: fold once, then retire it.
             let legacy = FsJournal::open(state_dir)?;
             let mut replayed = legacy

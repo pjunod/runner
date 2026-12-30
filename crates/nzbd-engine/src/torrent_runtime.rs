@@ -686,11 +686,24 @@ pub fn payload_is_within_root(path: &Path, root: &Path) -> bool {
 /// resolved. A root that does not exist yet is resolved up to its nearest
 /// existing parent; one that cannot be read is left out.
 pub(crate) fn resolve_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
-    roots.iter().filter_map(|root| resolve_root(root)).collect()
+    roots
+        .iter()
+        .filter_map(|root| {
+            let resolved = resolve_root(root);
+            if resolved.is_none() {
+                tracing::warn!(
+                    root = %root.display(),
+                    "cannot resolve a torrent folder; its torrents will not become ready if it is behind a link"
+                );
+            }
+            resolved
+        })
+        .collect()
 }
 
 fn resolve_root(root: &Path) -> Option<PathBuf> {
-    let mut existing = root;
+    let absolute = std::path::absolute(root).ok()?;
+    let mut existing = absolute.as_path();
     let mut missing = Vec::new();
     loop {
         match existing.canonicalize() {
@@ -1650,6 +1663,14 @@ mod tests {
         // start.
         let roots = resolve_roots(&[base.join("link/films")]);
         assert_eq!(roots, vec![volume.join("films")]);
+        assert_eq!(
+            resolve_roots(&[PathBuf::from("not-created-yet")]),
+            vec![std::env::current_dir()
+                .unwrap()
+                .canonicalize()
+                .unwrap()
+                .join("not-created-yet")]
+        );
         let films = volume.join("films");
         std::fs::create_dir_all(films.join("release")).unwrap();
         symlink(&outside, films.join("redirect")).unwrap();
