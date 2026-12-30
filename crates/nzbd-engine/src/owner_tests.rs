@@ -2392,7 +2392,11 @@ async fn a_full_disk_is_recorded_under_the_configured_name_of_a_linked_folder() 
     std::fs::create_dir_all(&default).unwrap();
     std::fs::create_dir_all(&volume).unwrap();
     std::os::unix::fs::symlink(&volume, &link).unwrap();
-    owner.torrent_payload_roots = vec![default, link.clone()];
+    // A longer name for the folder above must not win over the closer match.
+    let above = default.join("deeper/link");
+    std::fs::create_dir_all(default.join("deeper")).unwrap();
+    std::os::unix::fs::symlink(&base, &above).unwrap();
+    owner.torrent_payload_roots = vec![default, link.clone(), above];
     let mut job = control_torrent_job();
     job.torrent.as_mut().unwrap().payload_root = volume;
     owner.state.jobs.push(job);

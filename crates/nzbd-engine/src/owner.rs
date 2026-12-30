@@ -10717,14 +10717,17 @@ impl Owner {
         }
         self.torrent_payload_roots
             .iter()
-            .filter(|root| {
-                payload_root.starts_with(root)
-                    || root
-                        .canonicalize()
-                        .is_ok_and(|root| payload_root.starts_with(root))
+            .filter_map(|root| {
+                [Some(root.clone()), root.canonicalize().ok()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|form| payload_root.starts_with(form))
+                    .map(|form| form.components().count())
+                    .max()
+                    .map(|depth| (depth, root))
             })
-            .max_by_key(|root| root.components().count())
-            .cloned()
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, root)| root.clone())
             .or(Some(payload_root))
     }
 
