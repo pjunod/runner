@@ -2,7 +2,7 @@ import React from 'react';
 import { Modal, Pressable, ScrollView, StyleSheet, Text, TextInput } from 'react-native';
 import { DashboardScreen, JobCard, makeStyles } from '../src/screens/DashboardScreen';
 import { ActionButton } from '../src/components/ActionButton';
-import { ThemeSwitcher } from '../src/components/ThemeSwitcher';
+import { DisplaySheet, ThemeSwitcher } from '../src/components/ThemeSwitcher';
 import { useNzbd } from '../src/hooks/useNzbd';
 import { LayoutPreference, resolveTheme } from '../src/theme';
 import { NzbdClient } from '../src/api/client';
@@ -86,13 +86,13 @@ async function renderDashboard(overrides: object = {}) {
 }
 
 test('the open Display picker follows layout changes with the Marquee palette active', async () => {
-  await act(async () => { tree = create(<ThemeSwitcher compact />); });
+  await act(async () => { tree = create(<ThemeSwitcher />); });
   const trigger = () => tree.root.findByProps({ accessibilityLabel: 'Display settings' });
   await act(async () => trigger().props.onPress());
 
   for (const layout of ['classic', 'marquee', 'plex', 'theater'] as const) {
     mockLayout = layout;
-    await act(async () => tree.update(<ThemeSwitcher compact />));
+    await act(async () => tree.update(<ThemeSwitcher />));
     const buttons = tree.root.findAllByType(Pressable);
     const choices = buttons.filter((button: any) => button.props.accessibilityState?.selected !== undefined);
     const done = buttons.find((button: any) => button.findAllByType(Text).some((t: any) => t.props.children === 'Done'));
@@ -137,9 +137,11 @@ test('Display stays open when the queue header moves into and out of Marquee', a
   const dashboard = tree.root.findByType(DashboardScreen);
   const props = dashboard.props;
   await act(async () => tree.root.findByProps({ accessibilityLabel: 'Display settings' }).props.onPress());
+  const sheet = tree.root.findByType(DisplaySheet);
   for (const layout of ['marquee', 'classic'] as const) {
     mockLayout = layout;
     await act(async () => tree.update(<DashboardScreen {...props} />));
+    expect(tree.root.findByType(DisplaySheet)).toBe(sheet);
     expect(tree.root.findAllByType(Modal).some((modal: any) => modal.props.visible &&
       modal.findAllByProps({ accessibilityLabel: 'Close display settings' }).length)).toBe(true);
   }
@@ -158,8 +160,9 @@ test('Marquee scrolls both lanes, volume rows and expanded job controls together
   jest.spyOn(NzbdClient.prototype, 'getFailureKeep').mockResolvedValue({ available: false, keep: false });
   await renderDashboard({ snapshot: { jobs: [job(1, 'downloading', { priority: 0 })], status }, setJobPriority, error: 'Action failed' });
 
-  const queue = tree.root.findByType(ScrollView);
-  expect(tree.root.findAllByType(ScrollView)).toHaveLength(1);
+  const [feedback, queue] = tree.root.findAllByType(ScrollView);
+  expect(flat(feedback.props.style)).toMatchObject({ flexGrow: 0, maxHeight: '25%' });
+  expect(feedback.findAllByType(Text).some((n: any) => n.props.children === 'Action failed')).toBe(true);
   expect(queue.findAll((n: any) => n.props.accessibilityRole === 'tablist')).toHaveLength(0);
   for (const label of ['Display settings', 'Pause downloads', 'Pause post-processing', 'Add', 'Server']) {
     expect(queue.findByProps({ accessibilityLabel: label }).props.disabled).toBeFalsy();
@@ -176,7 +179,7 @@ test('Marquee scrolls both lanes, volume rows and expanded job controls together
   await act(async () => high.props.onPress());
   expect(setJobPriority).toHaveBeenCalledWith(1, 50);
   expect(queue.findAllByProps({ accessibilityLabel: 'Dismiss message' })).toHaveLength(0);
-  expect(tree.root.findByProps({ accessibilityLabel: 'Dismiss message' })).toBeDefined();
+  expect(feedback.findByProps({ accessibilityLabel: 'Dismiss message' })).toBeDefined();
   expect(queue.findByProps({ accessibilityLabel: 'Pause' })).toBeDefined();
 });
 

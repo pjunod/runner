@@ -43,7 +43,7 @@ import { FailureKeepControl } from '../components/FailureKeepControl';
 import { DeliveryLifecyclePanel } from '../components/DeliveryLifecyclePanel';
 import { deliveryReference } from '../deliveryTiming';
 import { ActionButton } from '../components/ActionButton';
-import { ThemeSwitcher } from '../components/ThemeSwitcher';
+import { DisplaySheet, DisplayTrigger } from '../components/ThemeSwitcher';
 import { useNzbd } from '../hooks/useNzbd';
 import { QueueSectionKey, sectionQueueJobs, sectionTotals, isPostProcessingSection } from '../queueSections';
 import { DOWNLOAD_PRIORITIES, downloadPriorityLabel } from '../priority';
@@ -78,7 +78,7 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
   const { width } = useWindowDimensions();
   const wide = width >= 820;
   const [addOpen, setAddOpen] = useState(false);
-  const displayVisibility = useState(false);
+  const [displayOpen, setDisplayOpen] = useState(false);
   const [expanded, setExpanded] = useState<number | null>(null);
   const [seedEditor, setSeedEditor] = useState<number | null>(null);
   const [seedExplanation, setSeedExplanation] = useState<string | null>(null);
@@ -275,7 +275,7 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
           </View>
         </View>
         <View style={styles.headerActions}>
-          <ThemeSwitcher compact visibility={displayVisibility} />
+          <DisplayTrigger compact onPress={() => setDisplayOpen(true)} />
           {activeSection === 'queue' ? (
             QUEUE_LANES.map(({ lane, name }) => {
               const paused = !!status && lanePaused(status, lane);
@@ -347,7 +347,11 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
           setSeedEditor(null);
         }} /> : null}
       {!scrollHeader && header}
-      {feedback}
+      {scrollHeader && (error || notice) ? (
+        <ScrollView style={styles.queueFeedback} keyboardShouldPersistTaps="handled">
+          {feedback}
+        </ScrollView>
+      ) : feedback}
       {!scrollHeader && guard}
       {!bottomTabs ? sectionTabs : null}
       {!scrollHeader && overview}
@@ -467,6 +471,7 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
         </SafeAreaView>
       ) : null}
 
+      <DisplaySheet open={displayOpen} onClose={() => setDisplayOpen(false)} />
       <AddNzbModal
         busy={busyKey === 'add'}
         onClose={() => setAddOpen(false)}
@@ -1394,6 +1399,7 @@ export const makeStyles = (theme: Theme) =>
       maxWidth: '100%',
     },
     queuePausedText: { color: theme.warning, fontSize: 12, fontWeight: '700' },
+    queueFeedback: { flexGrow: 0, maxHeight: '25%' },
     errorBanner: {
       paddingHorizontal: 18,
       paddingVertical: 10,
