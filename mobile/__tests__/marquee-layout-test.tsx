@@ -1,10 +1,12 @@
 import React from 'react';
-import { Pressable, StyleSheet, Text } from 'react-native';
+import { Modal, Pressable, ScrollView, StyleSheet, Text, TextInput } from 'react-native';
 import { DashboardScreen, JobCard, makeStyles } from '../src/screens/DashboardScreen';
 import { ActionButton } from '../src/components/ActionButton';
 import { ThemeSwitcher } from '../src/components/ThemeSwitcher';
 import { useNzbd } from '../src/hooks/useNzbd';
 import { LayoutPreference, resolveTheme } from '../src/theme';
+import { NzbdClient } from '../src/api/client';
+import { DOWNLOAD_PRIORITIES } from '../src/priority';
 import { JobSummary } from '../src/api/types';
 import { queueSectionKey } from '../src/queueSections';
 const { act, create } = require('react-test-renderer');
@@ -13,6 +15,8 @@ const { act, create } = require('react-test-renderer');
 // (tab bar container, status badges, primary buttons) and that the default
 // layout renders none of it.
 
+const mockSetLayout = jest.fn();
+const mockSetPreference = jest.fn();
 let mockLayout: LayoutPreference = 'classic';
 jest.mock('../src/hooks/useNzbd');
 jest.mock('expo-secure-store', () => ({ isAvailableAsync: jest.fn(async () => false), getItemAsync: jest.fn(), setItemAsync: jest.fn() }));
@@ -21,14 +25,14 @@ jest.mock('../src/theme', () => {
   return { ...actual,
     useTheme: () => actual.resolveTheme('dark', 'dark', 'marquee'),
     useLayout: () => mockLayout,
-    useDisplayPreferences: () => ({ layout: mockLayout, preference: 'dark', palette: 'marquee', setLayout: jest.fn(), setPreference: jest.fn(), setPalette: jest.fn() }) };
+    useDisplayPreferences: () => ({ layout: mockLayout, preference: 'dark', palette: 'marquee', setLayout: mockSetLayout, setPreference: mockSetPreference, setPalette: jest.fn() }) };
 });
 jest.mock('react-native-safe-area-context', () => ({ SafeAreaView: require('react-native').View }));
 
 const theme = resolveTheme('dark', 'dark', 'marquee');
 const styles = makeStyles(theme);
 let tree: any;
-afterEach(async () => { if (tree) await act(async () => tree.unmount()); tree = undefined; mockLayout = 'classic'; });
+afterEach(async () => { if (tree) await act(async () => tree.unmount()); tree = undefined; jest.restoreAllMocks(); mockLayout = 'classic'; });
 
 function job(id: number, status: JobSummary['status'], extra: Partial<JobSummary> = {}): JobSummary {
   return { id, name: `Job ${id}`, status, size_bytes: 1000, downloaded_bytes: 400, total_articles: 10, done_articles: 4, rate_bps: 0, ...extra } as JobSummary;
@@ -75,8 +79,8 @@ test('Marquee cards sit on the surface colour; the default layout keeps the sect
   expect(flat(tree.root.findAll((n: any) => n.props.style && flat(n.props.style)?.borderLeftWidth === 3)[0].props.style).backgroundColor).toBe('rgba(1, 2, 3, 0.1)');
 });
 
-async function renderDashboard() {
-  (useNzbd as jest.Mock).mockImplementation(() => ({ snapshot: { jobs: [job(1, 'downloading')], status: null }, connectionState: 'live', busyKey: null }));
+async function renderDashboard(overrides: object = {}) {
+  (useNzbd as jest.Mock).mockImplementation(() => ({ snapshot: { jobs: [job(1, 'downloading')], status: null }, connectionState: 'live', busyKey: null, ...overrides }));
   const props = { config: { baseUrl: 'http://test', username: '', password: '', token: '' }, onEditConnection: jest.fn() };
   await act(async () => { tree = create(<DashboardScreen {...props} />); });
 }
@@ -93,7 +97,21 @@ test('the open Display picker follows layout changes with the Marquee palette ac
     const choices = buttons.filter((button: any) => button.props.accessibilityState?.selected !== undefined);
     const done = buttons.find((button: any) => button.findAllByType(Text).some((t: any) => t.props.children === 'Done'));
     expect(choices.length).toBeGreaterThan(0);
+    const scroll = tree.root.findByType(ScrollView);
+    const explanation = scroll.findAllByType(Text).filter((t: any) => t.props.children === 'Layout, color scheme, and appearance are independent.');
+    const scrollingButtons = scroll.findAllByType(Pressable);
+    expect(scrollingButtons).toHaveLength(choices.length);
+    expect(scrollingButtons).not.toContain(done);
+    expect(explanation).toHaveLength(layout === 'marquee' ? 1 : 0);
     if (layout === 'marquee') {
+      const first = scrollingButtons[0];
+      const last = scrollingButtons[scrollingButtons.length - 1];
+      expect(first.findByType(Text).props.children).toBe('Classic');
+      expect(last.findByType(Text).props.children).toBe('Dark');
+      await act(async () => last.props.onPress());
+      expect(mockSetPreference).toHaveBeenCalledWith('dark');
+      await act(async () => first.props.onPress());
+      expect(mockSetLayout).toHaveBeenCalledWith('classic');
       for (const button of [trigger(), done, ...choices]) {
         expect(flat(button.props.style)).toMatchObject({ minWidth: 48, minHeight: 48 });
       }
@@ -103,6 +121,66 @@ test('the open Display picker follows layout changes with the Marquee palette ac
       for (const choice of choices) expect(flat(choice.props.style).minHeight).toBe(36);
     }
   }
+});
+
+function highPriorityButton(container: any) {
+  const buttons = container.findAllByType(Pressable).filter((button: any) => button.props.accessibilityState?.selected !== undefined);
+  expect(buttons.map((button: any) => button.findByType(Text).props.children)).toEqual(DOWNLOAD_PRIORITIES.map(choice => choice.label));
+  for (const button of buttons) {
+    expect(flat(button.props.style)).toMatchObject({ minWidth: 48, minHeight: 48 });
+  }
+  return buttons.find((button: any) => button.findByType(Text).props.children === 'High');
+}
+
+test('Marquee scrolls both lanes, volume rows and expanded job controls together', async () => {
+  mockLayout = 'marquee';
+  const setJobPriority = jest.fn();
+  const storage = ['/working', '/completed', '/incoming'].map(path => ({
+    path, label: path, available_bytes: 25, total_bytes: 100, current: true,
+  }));
+  const status = {
+    storage, servers: [], blocked_servers: [], quota_reached: true, download_paused: false,
+    download_rate_bps: 0, remaining_bytes: 600, jobs_downloading: 1, jobs_queued: 0,
+  };
+  jest.spyOn(NzbdClient.prototype, 'getFailureKeep').mockResolvedValue({ available: false, keep: false });
+  await renderDashboard({ snapshot: { jobs: [job(1, 'downloading', { priority: 0 })], status }, setJobPriority });
+
+  const queue = tree.root.findByType(ScrollView);
+  expect(tree.root.findAllByType(ScrollView)).toHaveLength(1);
+  expect(queue.findAll((n: any) => n.props.accessibilityRole === 'tablist')).toHaveLength(0);
+  for (const label of ['Display settings', 'Pause downloads', 'Pause post-processing', 'Add', 'Server']) {
+    expect(queue.findByProps({ accessibilityLabel: label }).props.disabled).toBeFalsy();
+  }
+  const texts = queue.findAllByType(Text).map((t: any) => t.props.children);
+  expect(texts).toContain('Downloads are held because the configured quota was reached.');
+  for (const volume of storage) expect(texts).toContain(volume.path);
+
+  const cardButton = queue.findByType(JobCard).findByType(Pressable);
+  await act(async () => cardButton.props.onPress());
+  const high = highPriorityButton(queue);
+  await act(async () => high.props.onPress());
+  expect(setJobPriority).toHaveBeenCalledWith(1, 50);
+  expect(queue.findByProps({ accessibilityLabel: 'Pause' })).toBeDefined();
+});
+
+test('Marquee scrolls Add priorities and submit together and submits the selected priority', async () => {
+  mockLayout = 'marquee';
+  const addTorrentSource = jest.fn(async () => ({ id: 2 }));
+  await renderDashboard({ addTorrentSource });
+  await act(async () => tree.root.findByProps({ accessibilityLabel: 'Add' }).props.onPress());
+  const modal = tree.root.findAllByType(Modal).find((node: any) => node.props.visible);
+  const sheet = modal.findByType(ScrollView);
+  expect(sheet.props.keyboardShouldPersistTaps).toBe('handled');
+  const source = 'magnet:?xt=urn:btih:1234';
+  await act(async () => sheet.findAllByType(TextInput)[0].props.onChangeText(source));
+  const high = highPriorityButton(sheet);
+  await act(async () => high.props.onPress());
+  expect(high.props.accessibilityState.selected).toBe(true);
+  const submit = sheet.findByProps({ accessibilityLabel: 'Add to queue' });
+  expect(submit.props.disabled).toBe(false);
+  await act(async () => submit.props.onPress());
+  expect(addTorrentSource).toHaveBeenCalledWith(source, expect.objectContaining({ priority: 50 }));
+  expect(modal.props.visible).toBe(false);
 });
 
 test('on a phone the Marquee tab bar is a floating pill below the content, with 48 pt tabs', async () => {

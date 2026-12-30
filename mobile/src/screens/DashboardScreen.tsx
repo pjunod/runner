@@ -248,15 +248,11 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
     </View>
   );
 
-  return (
-    <SafeAreaView style={styles.safe} edges={['top', 'left', 'right']}>
-      {seedJob ? <SeedPolicyEditor key={seedJob.id} job={seedJob} busy={busyKey !== null}
-        explanation={seedExplanation} onClose={() => { setSeedEditor(null); setSeedExplanation(null); }} onSave={async (body) => {
-          await setSeedPolicy(seedJob.id, body);
-          if (activeConfig.current !== config) return;
-          setNotice('Seeding policy saved. Stopped torrents stay stopped until you start them.');
-          setSeedEditor(null);
-        }} /> : null}
+  // Wrapped actions and volume rows can fill even a portrait phone. Keep
+  // only navigation fixed and let the queue own all vertical scrolling.
+  const scrollHeader = marquee && activeSection === 'queue';
+  const header = (
+    <>
       <View style={[styles.header, layout === 'theater' && styles.headerTheater]}>
         <View style={styles.brandRow}>
           <View style={styles.brandMark}>
@@ -324,18 +320,33 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
         </Pressable>
       ) : null}
       {activeSection === 'queue' && status ? <GuardBanner status={status} styles={styles} /> : null}
+    </>
+  );
+  const overview = activeSection === 'queue' && status ? (
+    <View style={styles.overviewDock}>
+      <Overview status={status} storageIo={storageIo ?? noStorageIo} styles={styles} wide={wide} />
+    </View>
+  ) : null;
+  const contentStyle = wide ? [styles.content, styles.contentWide] : styles.content;
+  const QueueContent = marquee ? View : Fragment;
+  const contentProps = marquee ? { style: contentStyle } : {};
 
+  return (
+    <SafeAreaView style={styles.safe} edges={['top', 'left', 'right']}>
+      {seedJob ? <SeedPolicyEditor key={seedJob.id} job={seedJob} busy={busyKey !== null}
+        explanation={seedExplanation} onClose={() => { setSeedEditor(null); setSeedExplanation(null); }} onSave={async (body) => {
+          await setSeedPolicy(seedJob.id, body);
+          if (activeConfig.current !== config) return;
+          setNotice('Seeding policy saved. Stopped torrents stay stopped until you start them.');
+          setSeedEditor(null);
+        }} /> : null}
+      {!scrollHeader && header}
       {!bottomTabs ? sectionTabs : null}
-
-      {activeSection === 'queue' && status ? (
-        <View style={styles.overviewDock}>
-          <Overview status={status} storageIo={storageIo ?? noStorageIo} styles={styles} wide={wide} />
-        </View>
-      ) : null}
+      {!scrollHeader && overview}
 
       {activeSection === 'queue' ? (
         <ScrollView
-          contentContainerStyle={[styles.content, wide && styles.contentWide]}
+          contentContainerStyle={marquee ? undefined : contentStyle}
           refreshControl={
             <RefreshControl
               onRefresh={() => void refresh()}
@@ -345,91 +356,95 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
           }
           style={styles.queueScroll}
         >
-          <View style={[styles.dashboard, wide && styles.dashboardWide]}>
-            <View style={styles.queueColumn}>
-              <View style={styles.sectionHeading}>
-                <View>
-                  <Text style={styles.eyebrow}>QUEUE</Text>
-                  <Text style={styles.sectionTitle}>
-                    {jobs.length === 1 ? '1 job' : `${jobs.length} jobs`}
+          {marquee && header}
+          {marquee && overview}
+          <QueueContent {...contentProps}>
+            <View style={[styles.dashboard, wide && styles.dashboardWide]}>
+              <View style={styles.queueColumn}>
+                <View style={styles.sectionHeading}>
+                  <View>
+                    <Text style={styles.eyebrow}>QUEUE</Text>
+                    <Text style={styles.sectionTitle}>
+                      {jobs.length === 1 ? '1 job' : `${jobs.length} jobs`}
+                    </Text>
+                  </View>
+                  <Text style={styles.updated}>
+                    {lastUpdated ? `updated ${formatAge(lastUpdated)}` : 'connecting…'}
                   </Text>
                 </View>
-                <Text style={styles.updated}>
-                  {lastUpdated ? `updated ${formatAge(lastUpdated)}` : 'connecting…'}
-                </Text>
+
+                {jobs.length === 0 ? (
+                  <View style={styles.empty}>
+                    <Text style={styles.emptyTitle}>{snapshot ? 'Queue is empty' : 'Loading queue'}</Text>
+                    <Text style={styles.emptyText}>
+                      {snapshot
+                        ? 'Pick an NZB or torrent, or paste a magnet link, to start a download.'
+                        : 'Waiting for the first snapshot from Runner.'}
+                    </Text>
+                    {snapshot ? (
+                      <ActionButton label="Add a download" onPress={() => setAddOpen(true)} variant="primary" />
+                    ) : null}
+                  </View>
+                ) : (
+                  <View style={styles.jobList}>
+                    {jobSections.map(({ definition, jobs: sectionJobs }) => {
+                      const tone = queueSectionTone(definition.key, theme);
+                      const hidden = collapsed.includes(definition.key);
+                      const totals = sectionTotals(sectionJobs);
+                      const summary = definition.key === 'seeding'
+                        ? `↑ ${formatBytes(totals.uploadRate, '/s')} · ${formatBytes(totals.uploaded)} uploaded`
+                        : definition.collapsible ? `${formatBytes(totals.size)}${definition.key === 'completed' ? ' · files kept' : ''}` : '';
+                      return (
+                        <View key={definition.key} style={styles.queueGroup}>
+                          <Pressable accessibilityRole={definition.collapsible ? 'button' : 'header'}
+                            accessibilityLabel={`${definition.label}, ${sectionJobs.length} jobs${summary ? ', ' + summary : ''}`}
+                            accessibilityState={definition.collapsible ? { expanded: !hidden } : undefined}
+                            onPress={definition.collapsible ? () => toggleCollapsed(definition.key) : undefined}
+                            style={[styles.queueGroupHeading, definition.collapsible && { minHeight: 44 }]}>
+                            {definition.collapsible ? <Text style={styles.queueGroupTitle}>{hidden ? '▸' : '▾'}</Text> : null}
+                            <View style={[styles.queueGroupAccent, { backgroundColor: tone.accent }]} />
+                            <Text style={styles.queueGroupTitle}>{definition.label}</Text>
+                            <Text style={styles.queueGroupCount}>{sectionJobs.length}</Text>
+                            {summary ? <Text style={styles.metaText}>{summary}</Text> : null}
+                          </Pressable>
+                          {!hidden ? <View style={styles.queueGroupJobs}>
+                            {sectionJobs.map(({ job, index }) => (
+                              <JobCard
+                                client={lifecycleClient}
+                                busy={busyKey !== null}
+                                expanded={expanded === job.id}
+                                index={index}
+                                job={job}
+                                key={job.id}
+                                movable={definition.ordered && torrentDisplayPhase(job) !== 'failed'}
+                                onAction={(action) => void mutateJob(job, action)}
+                                onDelete={() => confirmDelete(job)}
+                                onSeedOptions={() => { setSeedExplanation(null); setSeedEditor(job.id); }}
+                                onPriorityChange={(priority) => void mutatePriority(job, priority)}
+                                onToggle={() => setExpanded(expanded === job.id ? null : job.id)}
+                                sectionKey={definition.key}
+                                sectionLabel={definition.label}
+                                styles={styles}
+                                tone={tone}
+                                total={jobs.length}
+                              />
+                            ))}
+                          </View> : null}
+                        </View>
+                      );
+                    })}
+                  </View>
+                )}
               </View>
 
-              {jobs.length === 0 ? (
-                <View style={styles.empty}>
-                  <Text style={styles.emptyTitle}>{snapshot ? 'Queue is empty' : 'Loading queue'}</Text>
-                  <Text style={styles.emptyText}>
-                    {snapshot
-                      ? 'Pick an NZB or torrent, or paste a magnet link, to start a download.'
-                      : 'Waiting for the first snapshot from Runner.'}
-                  </Text>
-                  {snapshot ? (
-                    <ActionButton label="Add a download" onPress={() => setAddOpen(true)} variant="primary" />
-                  ) : null}
+              {wide && status ? (
+                <View style={styles.sidebar}>
+                  <ServerList status={status} styles={styles} />
                 </View>
-              ) : (
-                <View style={styles.jobList}>
-                  {jobSections.map(({ definition, jobs: sectionJobs }) => {
-                    const tone = queueSectionTone(definition.key, theme);
-                    const hidden = collapsed.includes(definition.key);
-                    const totals = sectionTotals(sectionJobs);
-                    const summary = definition.key === 'seeding'
-                      ? `↑ ${formatBytes(totals.uploadRate, '/s')} · ${formatBytes(totals.uploaded)} uploaded`
-                      : definition.collapsible ? `${formatBytes(totals.size)}${definition.key === 'completed' ? ' · files kept' : ''}` : '';
-                    return (
-                      <View key={definition.key} style={styles.queueGroup}>
-                        <Pressable accessibilityRole={definition.collapsible ? 'button' : 'header'}
-                          accessibilityLabel={`${definition.label}, ${sectionJobs.length} jobs${summary ? ', ' + summary : ''}`}
-                          accessibilityState={definition.collapsible ? { expanded: !hidden } : undefined}
-                          onPress={definition.collapsible ? () => toggleCollapsed(definition.key) : undefined}
-                          style={[styles.queueGroupHeading, definition.collapsible && { minHeight: 44 }]}>
-                          {definition.collapsible ? <Text style={styles.queueGroupTitle}>{hidden ? '▸' : '▾'}</Text> : null}
-                          <View style={[styles.queueGroupAccent, { backgroundColor: tone.accent }]} />
-                          <Text style={styles.queueGroupTitle}>{definition.label}</Text>
-                          <Text style={styles.queueGroupCount}>{sectionJobs.length}</Text>
-                          {summary ? <Text style={styles.metaText}>{summary}</Text> : null}
-                        </Pressable>
-                        {!hidden ? <View style={styles.queueGroupJobs}>
-                          {sectionJobs.map(({ job, index }) => (
-                            <JobCard
-                              client={lifecycleClient}
-                              busy={busyKey !== null}
-                              expanded={expanded === job.id}
-                              index={index}
-                              job={job}
-                              key={job.id}
-                              movable={definition.ordered && torrentDisplayPhase(job) !== 'failed'}
-                              onAction={(action) => void mutateJob(job, action)}
-                              onDelete={() => confirmDelete(job)}
-                              onSeedOptions={() => { setSeedExplanation(null); setSeedEditor(job.id); }}
-                              onPriorityChange={(priority) => void mutatePriority(job, priority)}
-                              onToggle={() => setExpanded(expanded === job.id ? null : job.id)}
-                              sectionKey={definition.key}
-                              sectionLabel={definition.label}
-                              styles={styles}
-                              tone={tone}
-                              total={jobs.length}
-                            />
-                          ))}
-                        </View> : null}
-                      </View>
-                    );
-                  })}
-                </View>
-              )}
+              ) : null}
             </View>
-
-            {wide && status ? (
-              <View style={styles.sidebar}>
-                <ServerList status={status} styles={styles} />
-              </View>
-            ) : null}
-          </View>
-          {!wide && status ? <ServerList status={status} styles={styles} /> : null}
+            {!wide && status ? <ServerList status={status} styles={styles} /> : null}
+          </QueueContent>
         </ScrollView>
       ) : activeSection === 'history' ? (
         <HistoryView config={config} />

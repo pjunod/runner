@@ -35,6 +35,10 @@ export function ThemeSwitcher({ compact = false }: { compact?: boolean }) {
   const marquee = layout === 'marquee';
   const styles = useMemo(() => makeStyles(theme, marquee), [theme, marquee]);
 
+  const subtitle = (
+    <Text style={styles.subtitle}>Layout, color scheme, and appearance are independent.</Text>
+  );
+
   return (
     <>
       <Pressable
@@ -59,7 +63,7 @@ export function ThemeSwitcher({ compact = false }: { compact?: boolean }) {
             <View style={styles.sheetHeader}>
               <View style={marquee && styles.headingText}>
                 <Text style={styles.title}>Display</Text>
-                <Text style={styles.subtitle}>Layout, color scheme, and appearance are independent.</Text>
+                {!marquee && subtitle}
               </View>
               <Pressable accessibilityRole="button" onPress={() => setOpen(false)} style={[styles.doneButton, styles.target]}>
                 <Text style={styles.done}>Done</Text>
@@ -67,6 +71,7 @@ export function ThemeSwitcher({ compact = false }: { compact?: boolean }) {
             </View>
 
             <ScrollView contentContainerStyle={styles.sheetContent} showsVerticalScrollIndicator={false} style={styles.sheetScroll}>
+              {marquee && subtitle}
               <ChoiceSection title="Layout" hint="Classic is the original native interface.">
                 {LAYOUT_OPTIONS.map((option) => (
                   <Choice
