@@ -2175,6 +2175,245 @@ async fn torrent_storage_recovery_clears_the_stop_reason() {
     assert_eq!(torrent.last_error, None);
 }
 
+/// Deliver one structural fact and let the owner fold it.
+async fn fold_fact(
+    owner: &mut Owner,
+    adapter: &crate::backend::BackendAdapterPort,
+    fact: BackendFact,
+) {
+    adapter.structural(fact).await.unwrap();
+    owner.fold_backend_structural();
+}
+
+fn stopped(reason: crate::backend::StopReason) -> BackendFact {
+    BackendFact::Stopped {
+        job: JobId(1),
+        reason,
+    }
+}
+
+/// A torrent the disk guard paused before it finished.
+fn storage_paused_torrent() -> Job {
+    let mut job = control_torrent_job();
+    job.status = JobStatus::Paused;
+    let torrent = job.torrent.as_mut().unwrap();
+    torrent.phase = TorrentPhase::PausedDownload;
+    torrent.last_error = Some("storage full".into());
+    torrent.stop_reason = Some(nzbd_types::TorrentStopReason::StorageFull);
+    job
+}
+
+/// The engine reports a full disk, and takes a start before the owner reads
+/// that report. The torrent runs, so it must not stay shown as paused.
+#[tokio::test]
+async fn a_torrent_started_across_a_full_disk_report_is_shown_running() {
+    use crate::backend::StopReason;
+    for (ready, intent, status, phase) in [
+        (
+            true,
+            TorrentControlIntent::Running,
+            JobStatus::Downloading,
+            TorrentPhase::Seeding,
+        ),
+        (
+            false,
+            TorrentControlIntent::Running,
+            JobStatus::Downloading,
+            TorrentPhase::Downloading,
+        ),
+        (
+            true,
+            TorrentControlIntent::Paused,
+            JobStatus::Paused,
+            TorrentPhase::PausedSeed,
+        ),
+    ] {
+        let (_tmp, mut owner, adapter, mut messages) = control_test_owner();
+        pump(&mut owner, &mut messages).await;
+        let mut job = control_torrent_job();
+        job.status = JobStatus::Downloading;
+        let torrent = job.torrent.as_mut().unwrap();
+        torrent.phase = phase;
+        torrent.ready_at_unix = ready.then_some(1);
+        torrent.control_intent = intent;
+        owner.state.jobs.push(job);
+
+        fold_fact(&mut owner, &adapter, stopped(StopReason::StorageFull)).await;
+        assert_eq!(owner.state.jobs[0].status, JobStatus::Paused);
+        fold_fact(&mut owner, &adapter, BackendFact::Resumed { job: JobId(1) }).await;
+        let job = &owner.state.jobs[0];
+        assert_eq!(job.status, status);
+        assert_eq!(job.torrent.as_ref().unwrap().phase, phase);
+        assert_eq!(
+            job.torrent.as_ref().unwrap().stop_reason.is_none(),
+            intent == TorrentControlIntent::Running
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_full_disk_is_recorded_against_the_folder_the_torrent_writes_to() {
+    use crate::{backend::StopReason, space_probe::SpaceOp};
+    let (tmp, mut owner, adapter, mut messages) = control_test_owner();
+    pump(&mut owner, &mut messages).await;
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let [default, films, elsewhere] = ["default", "films", "elsewhere"].map(|n| base.join(n));
+    for root in [&default, &films, &elsewhere] {
+        std::fs::create_dir_all(root).unwrap();
+    }
+    owner.torrent_payload_roots = vec![default.clone(), films.clone()];
+    for (payload_root, expected) in [
+        (PathBuf::new(), &default),
+        (films.clone(), &films),
+        // A seed kept for a media manager has a private folder in the root.
+        (films.join(".runner-seed-1"), &films),
+        (elsewhere.clone(), &elsewhere),
+    ] {
+        let mut job = control_torrent_job();
+        job.torrent.as_mut().unwrap().payload_root = payload_root;
+        owner.state.jobs = vec![job];
+        owner.enospc_failures.clear();
+        fold_fact(&mut owner, &adapter, stopped(StopReason::StorageFull)).await;
+        assert_eq!(
+            owner.enospc_failures.keys().collect::<Vec<_>>(),
+            [&SpaceOp::Directory(expected.clone())]
+        );
+        assert!(owner
+            .enospc_where
+            .as_ref()
+            .unwrap()
+            .contains(&*expected.to_string_lossy()));
+    }
+}
+
+#[tokio::test]
+async fn clearing_the_out_of_space_latch_releases_the_torrents_it_paused() {
+    let (_tmp, mut owner, _adapter, mut messages) = control_test_owner();
+    pump(&mut owner, &mut messages).await;
+    owner.observe_out_of_space_in("a write", None);
+    owner.state.jobs.push(storage_paused_torrent());
+    owner.update_disk_guard();
+    assert_eq!(owner.state.jobs[0].status, JobStatus::Paused);
+
+    owner.clear_enospc_latch();
+    assert!(!owner.disk_low);
+    let torrent = owner.state.jobs[0].torrent.as_ref().unwrap();
+    assert_eq!(owner.state.jobs[0].status, JobStatus::Queued);
+    assert_eq!(torrent.phase, TorrentPhase::Queued);
+    assert_eq!(torrent.stop_reason, None);
+}
+
+/// The guard pauses torrents on every volume. Taking the confirmation for a
+/// failed write would latch it, and blame volumes that have room.
+#[tokio::test]
+async fn the_disk_guards_own_pause_is_not_a_failed_write() {
+    use crate::backend::StopReason;
+    let (_tmp, mut owner, adapter, mut messages) = control_test_owner();
+    pump(&mut owner, &mut messages).await;
+    let mut job = control_torrent_job();
+    job.status = JobStatus::Downloading;
+    job.torrent.as_mut().unwrap().phase = TorrentPhase::Downloading;
+    owner.state.jobs.push(job);
+
+    // Confirmed after the guard opened again.
+    fold_fact(&mut owner, &adapter, stopped(StopReason::StorageHold)).await;
+    assert_eq!(owner.enospc_observed, 0);
+    assert!(!owner.enospc_latched && !owner.disk_low);
+    let job = &owner.state.jobs[0];
+    assert_eq!(job.status, JobStatus::Paused);
+    assert_eq!(
+        job.torrent.as_ref().unwrap().last_error.as_deref(),
+        Some("storage full")
+    );
+
+    owner.update_disk_guard();
+    assert_eq!(owner.state.jobs[0].status, JobStatus::Queued);
+}
+
+/// The torrent finishes just as the guard pauses it, so either fact can come
+/// first. It must seed once there is room, like any other finished torrent.
+#[tokio::test]
+async fn storage_recovery_releases_a_torrent_that_finished_as_it_was_paused() {
+    use crate::backend::StopReason;
+    for ready_first in [true, false] {
+        let (tmp, mut owner, adapter, mut messages) = control_test_owner();
+        pump(&mut owner, &mut messages).await;
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let content_path = root.join("payload.bin");
+        std::fs::write(&content_path, b"x").unwrap();
+        owner.torrent_payload_roots = vec![root];
+        let mut job = control_torrent_job();
+        job.status = JobStatus::Downloading;
+        job.torrent.as_mut().unwrap().phase = TorrentPhase::Downloading;
+        owner.state.jobs.push(job);
+        owner.torrent_progress.insert(
+            JobId(1),
+            crate::backend::TransferProgress {
+                verified_bytes: 1,
+                ..Default::default()
+            },
+        );
+        let ready = BackendFact::Ready {
+            job: JobId(1),
+            content_path,
+        };
+        let mut facts = [ready, stopped(StopReason::StorageHold)];
+        if !ready_first {
+            facts.reverse();
+        }
+        for fact in facts {
+            fold_fact(&mut owner, &adapter, fact).await;
+        }
+        let job = &owner.state.jobs[0];
+        assert_eq!(job.status, JobStatus::Paused);
+        assert!(job.torrent.as_ref().unwrap().ready_at_unix.is_some());
+
+        owner.update_disk_guard();
+        let job = &owner.state.jobs[0];
+        assert_eq!(job.status, JobStatus::Queued, "ready first: {ready_first}");
+        assert_eq!(
+            job.torrent.as_ref().unwrap().phase,
+            TorrentPhase::PausedSeed
+        );
+        assert_eq!(job.torrent.as_ref().unwrap().stop_reason, None);
+    }
+}
+
+/// Payload folders are recorded resolved, but configured as the user wrote
+/// them. The guard knows the volume only under the configured name.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_full_disk_is_recorded_under_the_configured_name_of_a_linked_folder() {
+    use crate::{backend::StopReason, space_probe::SpaceOp};
+    let (tmp, mut owner, adapter, mut messages) = control_test_owner();
+    pump(&mut owner, &mut messages).await;
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let (default, volume, link) = (base.join("default"), base.join("volume"), base.join("link"));
+    std::fs::create_dir_all(&default).unwrap();
+    std::fs::create_dir_all(&volume).unwrap();
+    std::os::unix::fs::symlink(&volume, &link).unwrap();
+    owner.torrent_payload_roots = vec![default, link.clone()];
+    let mut job = control_torrent_job();
+    job.torrent.as_mut().unwrap().payload_root = volume;
+    owner.state.jobs.push(job);
+    fold_fact(&mut owner, &adapter, stopped(StopReason::StorageFull)).await;
+    assert_eq!(
+        owner.enospc_failures.keys().collect::<Vec<_>>(),
+        [&SpaceOp::Directory(link)]
+    );
+}
+
+#[tokio::test]
+async fn storage_recovery_leaves_a_held_torrent_held() {
+    let (_tmp, mut owner, _adapter, mut messages) = control_test_owner();
+    pump(&mut owner, &mut messages).await;
+    let mut job = storage_paused_torrent();
+    job.status = JobStatus::Held;
+    owner.state.jobs.push(job);
+    owner.update_disk_guard();
+    assert_eq!(owner.state.jobs[0].status, JobStatus::Held);
+}
+
 #[tokio::test]
 async fn seed_policy_save_failure_rolls_back_without_stopping_the_torrent() {
     let (_tmp, mut owner, mut adapter, mut messages) =
