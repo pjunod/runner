@@ -10,8 +10,8 @@ use nzbd_engine::torrent_runtime::{validate_removal_payload, RemovalRefusal};
 use nzbd_engine::{AddOpts, EngineHandle};
 use nzbd_state::torrent_sources::PendingSourceStore;
 use nzbd_torrent::{
-    inspect_metainfo, PayloadLayout, TorrentAddConfig, TorrentRegistry, TorrentSession,
-    TorrentSourceFetchLimits,
+    inspect_metainfo, PayloadLayout, TorrentAddConfig, TorrentPhase as EnginePhase,
+    TorrentRegistry, TorrentSession, TorrentSourceFetchLimits,
 };
 use nzbd_types::{
     JobId, SeedPolicy, TorrentFileRecord, TorrentPhase, TorrentRecord, TorrentSource,
@@ -80,10 +80,12 @@ struct Association {
     /// reconciled with a queue-owner control. Managed admission deliberately
     /// starts paused, while the durable queue starts runnable.
     applied_pause: Option<bool>,
-    /// A start that arrived while the engine was checking the disk. Passing
-    /// it on would begin a second check of the same files, and whichever
-    /// check ends last fails the torrent. The poll issues it instead.
+    /// A start the engine cannot take yet, which the poll issues. Passed on
+    /// during a disk check, it would begin a second check of the same files,
+    /// and whichever check ends last fails the torrent. After an engine error
+    /// the torrent must first be restarted, which checks the disk.
     start_after_check: bool,
+    error_restarts: ErrorRestarts,
     content_path: PathBuf,
     files: Vec<PathBuf>,
     uploaded_base: u64,
@@ -95,7 +97,56 @@ struct Association {
     error_emitted: bool,
 }
 
+/// Paces the restarts of a torrent that keeps failing. Each one reads the
+/// whole payload, so they must not follow each other without pause.
+#[derive(Clone, Default)]
+struct ErrorRestarts {
+    /// Restarts since the torrent last did useful work.
+    count: u32,
+    not_before: Option<std::time::Instant>,
+}
+
+impl ErrorRestarts {
+    const FIRST_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
+    const MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+    /// Whether a torrent now in an error state may restart. The first restart
+    /// is immediate. A later one waits, twice as long each time, from when
+    /// this is first asked.
+    fn allow(&mut self, now: std::time::Instant) -> bool {
+        if self.count > 0 {
+            let doublings = (self.count - 1).min(16);
+            let delay = (Self::FIRST_DELAY * (1 << doublings)).min(Self::MAX_DELAY);
+            if now < *self.not_before.get_or_insert(now + delay) {
+                return false;
+            }
+        }
+        self.count += 1;
+        self.not_before = None;
+        true
+    }
+}
+
 impl Association {
+    /// Follow the torrent to its new engine handle, whose upload counter
+    /// starts again at zero.
+    fn reattach(&mut self, identity: nzbd_torrent::EngineIdentity) {
+        self.identity = identity;
+        let origin = self.engine_uploaded_origin.unwrap_or(0);
+        self.uploaded_base += self.last_engine_uploaded.saturating_sub(origin);
+        self.engine_uploaded_origin = Some(0);
+        self.last_engine_uploaded = 0;
+    }
+
+    /// Whether a sample shows new verified data, or uploads once the payload
+    /// is complete. A torrent that uploads what it has can still be failing
+    /// every write.
+    fn does_its_work(&self, stats: &nzbd_torrent::TorrentStats) -> bool {
+        stats.phase == EnginePhase::Live
+            && (stats.progress_bytes > self.last_engine_progress
+                || (stats.finished && stats.uploaded_bytes > self.last_engine_uploaded))
+    }
+
     /// Record an engine sample and report whether any counter advanced. A
     /// moving disk check counts, so a long one does not look idle and yield
     /// its download slot.
@@ -839,6 +890,7 @@ impl TorrentAdmissionService {
                         identity,
                         applied_pause: None,
                         start_after_check: false,
+                        error_restarts: ErrorRestarts::default(),
                         content_path,
                         files,
                         uploaded_base: torrent.uploaded_bytes,
@@ -1264,7 +1316,7 @@ impl TorrentAdmissionService {
                 .registry
                 .lock()
                 .await
-                .has_session_identity(&association.identity)
+                .is_controllable(&association.identity)
             {
                 return Ok(());
             }
@@ -1361,6 +1413,7 @@ impl TorrentAdmissionService {
                 identity,
                 applied_pause: None,
                 start_after_check: false,
+                error_restarts: ErrorRestarts::default(),
                 content_path: descriptor.content_path(&record.payload_root, layout),
                 files: descriptor.files.into_iter().map(|(path, _)| path).collect(),
                 uploaded_base: record.uploaded_bytes,
@@ -1921,7 +1974,7 @@ async fn run_backend_executor(
             Wake::Command(Some(command)) => command,
             Wake::Command(None) => break,
             Wake::Poll => {
-                start_checked_torrents(&registry, &associations).await;
+                issue_held_starts(&registry, &associations).await;
                 publish_backend_state(&adapter, &registry, &associations, &engine).await;
                 continue;
             }
@@ -2083,7 +2136,11 @@ async fn publish_backend_state(
             let uploaded_bytes = association
                 .uploaded_base
                 .saturating_add(stats.uploaded_bytes.saturating_sub(origin));
+            let worked = association.does_its_work(&stats);
             let progressed = association.advanced(&stats);
+            if worked {
+                association.error_restarts = ErrorRestarts::default();
+            }
             if stats.error.is_none() {
                 association.error_emitted = false;
             }
@@ -2117,6 +2174,9 @@ async fn publish_backend_state(
                 .filter(|_| !association.error_emitted)
                 .inspect(|_| {
                     association.error_emitted = true;
+                    // The owner now counts the torrent as stopped and decides
+                    // whether to start it, so a held start must not.
+                    association.start_after_check = false;
                 });
             (progress, ready, error)
         };
@@ -2278,7 +2338,10 @@ async fn apply_pause_resume(
     registry: &Arc<tokio::sync::Mutex<TorrentRegistry>>,
     associations: &Arc<tokio::sync::Mutex<HashMap<JobId, Association>>>,
 ) -> Option<BackendFact> {
-    let Some(association) = associations.lock().await.get(&job).cloned() else {
+    // Same lock order as `attach_seed`.
+    let mut registry = registry.lock().await;
+    let mut associations = associations.lock().await;
+    let Some(association) = associations.get_mut(&job) else {
         // The durable queue commit precedes managed-engine association. A
         // scheduler Start can cross that narrow boundary, so keep it
         // retryable rather than terminally failing a valid admission.
@@ -2287,28 +2350,30 @@ async fn apply_pause_resume(
             reason: StopReason::Transient,
         });
     };
-    if association.applied_pause == Some(pause) {
+    // An engine error ends an earlier start, so another is not a duplicate,
+    // unless that one is still waiting to be issued.
+    let start_ended = !pause
+        && !association.start_after_check
+        && engine_phase(&registry, association) == Some(EnginePhase::Error);
+    if pause && pause_reason == StopReason::Paused {
+        // The next start is the user's, not a retry. This holds even if the
+        // torrent already yielded its slot. The disk guard's pause proves
+        // nothing: its probe can pass while this torrent's writes still fail.
+        association.error_restarts = ErrorRestarts::default();
+    }
+    if association.applied_pause == Some(pause) && !start_ended {
         return None;
     }
-    let mut deferred = false;
-    let result = {
-        let registry = registry.lock().await;
-        if pause {
-            registry.pause(&association.identity).await
-        } else if is_checking(&registry, &association.identity) {
-            deferred = true;
-            Ok(())
-        } else {
-            registry.resume(&association.identity).await
-        }
+    let result = if pause {
+        registry.pause(&association.identity).await
+    } else {
+        issue_start(&mut registry, association).await
     };
     match result {
         Ok(()) => {
-            if let Some(association) = associations.lock().await.get_mut(&job) {
-                association.applied_pause = Some(pause);
-                association.start_after_check = deferred;
-            }
+            association.applied_pause = Some(pause);
             if pause {
+                association.start_after_check = false;
                 Some(BackendFact::Stopped {
                     job,
                     reason: pause_reason,
@@ -2319,38 +2384,70 @@ async fn apply_pause_resume(
         }
         // Never send an engine diagnostic across the owner boundary: it may
         // contain a passkey, query, peer address, or untrusted path. A handle
-        // that disappeared is terminal, but rqbit can reject a control while
-        // it is still initializing; that is a live, retryable condition.
+        // that disappeared is terminal; any other refusal is retryable.
         Err(error) => Some(control_error_fact(job, error)),
     }
 }
 
-fn is_checking(registry: &TorrentRegistry, identity: &nzbd_torrent::EngineIdentity) -> bool {
+fn engine_phase(registry: &TorrentRegistry, association: &Association) -> Option<EnginePhase> {
     registry
-        .stats(identity)
-        .is_some_and(|stats| stats.phase == nzbd_torrent::TorrentPhase::Initializing)
+        .stats(&association.identity)
+        .map(|stats| stats.phase)
 }
 
-/// Issue the starts held back by [`Association::start_after_check`] whose disk
-/// check has ended. A refused one stays held for the next poll.
-async fn start_checked_torrents(
+/// Start a torrent, or do what must come first and leave the start held in
+/// [`Association::start_after_check`] for the poll.
+///
+/// A torrent in an error state is replaced by a paused one, so the engine
+/// never runs a check that would go live by itself, and never refuses a pause.
+async fn issue_start(
+    registry: &mut TorrentRegistry,
+    association: &mut Association,
+) -> Result<(), nzbd_torrent::TorrentError> {
+    match engine_phase(registry, association) {
+        Some(EnginePhase::Initializing) => {
+            association.start_after_check = true;
+            Ok(())
+        }
+        Some(EnginePhase::Error) => {
+            association.start_after_check = true;
+            if !association.error_restarts.allow(std::time::Instant::now()) {
+                return Ok(());
+            }
+            // Report the next error even if no poll sees this one cleared.
+            association.error_emitted = false;
+            match registry.restart_failed(&association.identity).await {
+                Ok(identity) => association.reattach(identity),
+                // Still in its error state, which the poll reports. The
+                // engine's text can carry a path; do not log it.
+                Err(_) => tracing::warn!(
+                    info_hash = association.identity.info_hash_v1,
+                    "a failed torrent could not be restarted"
+                ),
+            }
+            Ok(())
+        }
+        _ => {
+            registry.resume(&association.identity).await?;
+            association.start_after_check = false;
+            Ok(())
+        }
+    }
+}
+
+/// Issue the starts held in [`Association::start_after_check`]. One that the
+/// engine still cannot take stays held for the next poll.
+async fn issue_held_starts(
     registry: &Arc<tokio::sync::Mutex<TorrentRegistry>>,
     associations: &Arc<tokio::sync::Mutex<HashMap<JobId, Association>>>,
 ) {
     // Same lock order as `attach_seed`.
-    let registry = registry.lock().await;
+    let mut registry = registry.lock().await;
     let mut associations = associations.lock().await;
     for (job, association) in associations.iter_mut() {
-        if !association.start_after_check {
-            continue;
-        }
-        if is_checking(&registry, &association.identity) {
-            continue;
-        }
-        match registry.resume(&association.identity).await {
-            Ok(()) => association.start_after_check = false,
+        if association.start_after_check && issue_start(&mut registry, association).await.is_err() {
             // The engine's text can carry a passkey or a path; do not log it.
-            Err(_) => tracing::warn!(job = job.0, "torrent start after its disk check failed"),
+            tracing::warn!(job = job.0, "held torrent start failed");
         }
     }
 }
@@ -2648,6 +2745,7 @@ mod tests {
     use http_body_util::BodyExt;
     use nzbd_engine::backend::backend_channel;
     use nzbd_engine::{Engine, EngineConfig, Tuning};
+    use nzbd_torrent::disk_faults::DiskFaults;
     use nzbd_torrent::{TorrentAddConfig, TorrentSessionConfig};
     use sha1::{Digest, Sha1};
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -3499,6 +3597,7 @@ mod tests {
             },
             applied_pause: None,
             start_after_check: false,
+            error_restarts: ErrorRestarts::default(),
             content_path: PathBuf::new(),
             files: vec![],
             uploaded_base: 0,
@@ -3535,6 +3634,13 @@ mod tests {
             association.advanced(&sample(Live, 2, 0)),
             "real progress below the old checkpoint is activity"
         );
+
+        let mut uploading = sample(Live, 2, 0);
+        uploading.uploaded_bytes = 1;
+        assert!(!association.does_its_work(&uploading));
+        uploading.finished = true;
+        assert!(association.does_its_work(&uploading));
+        assert!(association.does_its_work(&sample(Live, 3, 0)));
     }
 
     #[tokio::test]
@@ -3562,6 +3668,7 @@ mod tests {
                 identity: identity.clone(),
                 applied_pause: None,
                 start_after_check: false,
+                error_restarts: ErrorRestarts::default(),
                 content_path: tmp.path().join("payload/executor.bin"),
                 files: vec![PathBuf::from("executor.bin")],
                 uploaded_base: 0,
@@ -3647,6 +3754,373 @@ mod tests {
         executor.await.unwrap();
         engine.shutdown().await;
         session.stop().await;
+    }
+
+    /// The test's hold on the disk. Letting go ends a stall, because a failed
+    /// test cannot shut its runtime down while a read is still waiting.
+    struct TestDisk(Arc<DiskFaults>);
+
+    impl TestDisk {
+        fn set_full(&self, full: bool) {
+            self.0.full.store(full, Ordering::SeqCst);
+        }
+
+        fn set_stalled(&self, stalled: bool) {
+            self.0.stalled.store(stalled, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for TestDisk {
+        fn drop(&mut self) {
+            self.set_stalled(false);
+        }
+    }
+
+    /// A torrent being fetched by the real engine, from a peer on this host,
+    /// behind the real backend executor. The test plays the queue owner.
+    struct ControlledTorrent {
+        tmp: tempfile::TempDir,
+        disk: TestDisk,
+        seeder: TorrentSession,
+        session: TorrentSession,
+        registry: Arc<tokio::sync::Mutex<TorrentRegistry>>,
+        associations: Arc<tokio::sync::Mutex<HashMap<JobId, Association>>>,
+        identity: nzbd_torrent::EngineIdentity,
+        owner: nzbd_engine::backend::BackendOwnerPort,
+        engine: EngineHandle,
+        executor: tokio::task::JoinHandle<()>,
+    }
+
+    impl ControlledTorrent {
+        const JOB: JobId = JobId(7);
+        const PAYLOAD: &'static [u8] = &[7; 200_000];
+        const START: BackendCommand = BackendCommand::Start { job: Self::JOB };
+        const PAUSE: BackendCommand = BackendCommand::Pause { job: Self::JOB };
+        const STARTED: BackendFact = BackendFact::Resumed { job: Self::JOB };
+        const PAUSED: BackendFact = BackendFact::Stopped {
+            job: Self::JOB,
+            reason: StopReason::Paused,
+        };
+        const DISK_FULL: BackendFact = BackendFact::Stopped {
+            job: Self::JOB,
+            reason: StopReason::StorageFull,
+        };
+
+        /// Added by admission, to a disk with room.
+        async fn admitted() -> Self {
+            Self::new(false, false).await
+        }
+
+        /// Added by restart recovery, which reopens existing files, to a disk
+        /// that is full, so its first check fails.
+        async fn restored_to_a_full_disk() -> Self {
+            let mut torrent = Self::new(true, true).await;
+            torrent.wait_for_fact(Self::DISK_FULL).await;
+            torrent
+        }
+
+        async fn new(overwrite: bool, disk_full: bool) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let metainfo = swarm_metainfo(Self::PAYLOAD, false).0;
+            let name = nzbd_torrent::inspect_metainfo(&metainfo, false, false)
+                .unwrap()
+                .name;
+            let seed_root = tmp.path().join("seed");
+            std::fs::create_dir_all(&seed_root).unwrap();
+            std::fs::write(seed_root.join(&name), Self::PAYLOAD).unwrap();
+            let seeder = TorrentSession::start_with_dht_bootstrap_for_test(
+                seed_root,
+                TorrentSessionConfig {
+                    listen_port_range: Some(30_000..60_000),
+                    ..Default::default()
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            let seed = seeder
+                .add_metainfo(
+                    metainfo.clone(),
+                    TorrentAddConfig {
+                        overwrite: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            seed.wait_until_completed().await.unwrap();
+            let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, seeder.tcp_listen_port().unwrap()));
+
+            let disk = TestDisk(Arc::default());
+            disk.set_full(disk_full);
+            let session = TorrentSession::start_with_disk_faults_for_test(
+                tmp.path().join("payload"),
+                TorrentSessionConfig::default(),
+                disk.0.clone(),
+            )
+            .await
+            .unwrap();
+            let mut registry = TorrentRegistry::new(session.clone());
+            let identity = registry
+                .add_committed(
+                    metainfo,
+                    TorrentAddConfig {
+                        paused: true,
+                        overwrite,
+                        initial_peers: vec![peer],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let registry = Arc::new(tokio::sync::Mutex::new(registry));
+            let associations = Arc::new(tokio::sync::Mutex::new(HashMap::from([(
+                Self::JOB,
+                Association {
+                    identity: identity.clone(),
+                    applied_pause: None,
+                    start_after_check: false,
+                    error_restarts: ErrorRestarts::default(),
+                    content_path: tmp.path().join("payload").join(&name),
+                    files: vec![PathBuf::from(name)],
+                    uploaded_base: 0,
+                    engine_uploaded_origin: None,
+                    last_engine_progress: 0,
+                    last_engine_scanned: 0,
+                    last_engine_uploaded: 0,
+                    ready_emitted: false,
+                    error_emitted: false,
+                },
+            )])));
+            let (owner, adapter) = backend_channel(8, 64);
+            let engine = Engine::spawn(EngineConfig::single_node(
+                vec![],
+                tmp.path().join("state"),
+                tmp.path().join("dest"),
+                Tuning::default(),
+                None,
+            ))
+            .await
+            .unwrap();
+            let executor = tokio::spawn(run_backend_executor(
+                adapter,
+                registry.clone(),
+                associations.clone(),
+                None,
+                engine.clone(),
+                Default::default(),
+                Default::default(),
+            ));
+            Self {
+                tmp,
+                disk,
+                seeder,
+                session,
+                registry,
+                associations,
+                identity,
+                owner,
+                engine,
+                executor,
+            }
+        }
+
+        /// Start it, and let the disk fill up while it downloads.
+        async fn fail_with_a_full_disk(&mut self) {
+            self.wait_for_phase(EnginePhase::Paused).await;
+            self.disk.set_full(true);
+            self.command(Self::START, Self::STARTED).await;
+            self.wait_for_fact(Self::DISK_FULL).await;
+            assert_eq!(self.stats().await.phase, EnginePhase::Error);
+        }
+
+        async fn stats(&self) -> nzbd_torrent::TorrentStats {
+            self.registry.lock().await.stats(&self.identity).unwrap()
+        }
+
+        async fn wait_for_phase(&self, wanted: EnginePhase) {
+            wait_for(&format!("{wanted:?}"), async || {
+                self.stats().await.phase == wanted
+            })
+            .await;
+        }
+
+        async fn wait_until_finished(&self) {
+            wait_for("the finished payload", async || self.stats().await.finished).await;
+        }
+
+        async fn command(&mut self, command: BackendCommand, wanted: BackendFact) {
+            self.owner.try_command(command).unwrap();
+            self.wait_for_fact(wanted).await;
+        }
+
+        async fn wait_for_fact(&mut self, wanted: BackendFact) {
+            let mut other = Vec::new();
+            let found = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    match self.owner.try_structural() {
+                        Ok(fact) if fact == wanted => return,
+                        Ok(fact) => other.push(fact),
+                        Err(_) => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+                    }
+                }
+            })
+            .await;
+            assert!(found.is_ok(), "expected {wanted:?}, got {other:?}");
+        }
+
+        async fn stop(self) {
+            drop(self.owner);
+            self.executor.await.unwrap();
+            self.engine.shutdown().await;
+            self.session.stop().await;
+            self.seeder.stop().await;
+            drop(self.tmp);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_start_after_an_engine_error_finishes_the_download() {
+        let mut torrent = ControlledTorrent::admitted().await;
+        torrent.fail_with_a_full_disk().await;
+
+        torrent.disk.set_full(false);
+        torrent
+            .command(ControlledTorrent::START, ControlledTorrent::STARTED)
+            .await;
+        torrent.wait_until_finished().await;
+        torrent.stop().await;
+    }
+
+    #[test]
+    fn uploads_before_and_after_a_restart_are_both_counted() {
+        let identity = |id| nzbd_torrent::EngineIdentity {
+            id,
+            info_hash_v1: "a".repeat(40),
+        };
+        let mut association = Association {
+            identity: identity(7),
+            applied_pause: None,
+            start_after_check: false,
+            error_restarts: ErrorRestarts::default(),
+            content_path: PathBuf::new(),
+            files: vec![],
+            uploaded_base: 100,
+            engine_uploaded_origin: Some(20),
+            last_engine_progress: 0,
+            last_engine_scanned: 0,
+            last_engine_uploaded: 50,
+            ready_emitted: false,
+            error_emitted: false,
+        };
+        association.reattach(identity(8));
+        assert_eq!(association.identity.id, 8);
+        assert_eq!(association.uploaded_base, 130);
+        assert_eq!(association.engine_uploaded_origin, Some(0));
+        assert_eq!(association.last_engine_uploaded, 0);
+    }
+
+    #[test]
+    fn repeated_error_restarts_are_paced() {
+        let mut restarts = ErrorRestarts::default();
+        let mut now = std::time::Instant::now();
+        assert!(restarts.allow(now), "the first restart is immediate");
+        for expected in [30, 60, 120, 240, 480, 960, 1920, 3600, 3600] {
+            assert!(!restarts.allow(now));
+            now += std::time::Duration::from_secs(expected - 1);
+            assert!(!restarts.allow(now));
+            now += std::time::Duration::from_secs(1);
+            assert!(restarts.allow(now), "after {expected} s");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_restart_that_fails_again_is_reported_and_waits() {
+        let mut torrent = ControlledTorrent::admitted().await;
+        torrent.fail_with_a_full_disk().await;
+        torrent
+            .command(ControlledTorrent::START, ControlledTorrent::STARTED)
+            .await;
+        torrent.wait_for_fact(ControlledTorrent::DISK_FULL).await;
+
+        // Told of the error, the owner may give the slot to another torrent.
+        let held = torrent.associations.lock().await[&ControlledTorrent::JOB].start_after_check;
+        assert!(!held, "the failed start must not try again by itself");
+
+        // Or it answers with another start. With room again it
+        // would finish at once, but the next restart is not due.
+        torrent.disk.set_full(false);
+        torrent.owner.try_command(ControlledTorrent::START).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert_eq!(torrent.stats().await.phase, EnginePhase::Error);
+
+        // Neither the scheduler nor the disk guard ends the wait.
+        let restarts = async |torrent: &ControlledTorrent| {
+            torrent.associations.lock().await[&ControlledTorrent::JOB]
+                .error_restarts
+                .count
+        };
+        torrent
+            .command(
+                BackendCommand::PauseForStorage {
+                    job: ControlledTorrent::JOB,
+                },
+                ControlledTorrent::DISK_FULL,
+            )
+            .await;
+        assert_eq!(restarts(&torrent).await, 1);
+
+        // The user does, though the torrent is paused already.
+        torrent.owner.try_command(ControlledTorrent::PAUSE).unwrap();
+        torrent
+            .command(ControlledTorrent::START, ControlledTorrent::STARTED)
+            .await;
+        torrent.wait_until_finished().await;
+        torrent.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_torrent_paused_in_an_engine_error_can_be_started_again() {
+        let mut torrent = ControlledTorrent::admitted().await;
+        torrent.fail_with_a_full_disk().await;
+
+        torrent
+            .command(ControlledTorrent::PAUSE, ControlledTorrent::PAUSED)
+            .await;
+        torrent.disk.set_full(false);
+        torrent
+            .command(ControlledTorrent::START, ControlledTorrent::STARTED)
+            .await;
+        torrent.wait_until_finished().await;
+        torrent.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pause_during_the_recheck_after_an_engine_error_holds() {
+        let mut torrent = ControlledTorrent::restored_to_a_full_disk().await;
+
+        torrent.disk.set_full(false);
+        torrent.disk.set_stalled(true);
+        torrent
+            .command(ControlledTorrent::START, ControlledTorrent::STARTED)
+            .await;
+        torrent.wait_for_phase(EnginePhase::Initializing).await;
+        torrent
+            .command(ControlledTorrent::PAUSE, ControlledTorrent::PAUSED)
+            .await;
+        torrent.disk.set_stalled(false);
+        // Watch across several polls: it must never go live.
+        for _ in 0..250 {
+            assert_ne!(torrent.stats().await.phase, EnginePhase::Live);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(torrent.stats().await.phase, EnginePhase::Paused);
+
+        torrent
+            .command(ControlledTorrent::START, ControlledTorrent::STARTED)
+            .await;
+        torrent.wait_until_finished().await;
+        torrent.stop().await;
     }
 
     #[tokio::test]
