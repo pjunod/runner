@@ -6,6 +6,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod disk_faults;
 pub mod identity;
 mod source_fetch;
 
@@ -718,7 +721,21 @@ impl TorrentSession {
         output_root: PathBuf,
         config: TorrentSessionConfig,
     ) -> Result<Self, TorrentError> {
-        Self::start_internal(output_root, config, None).await
+        Self::start_internal(output_root, config, None, None).await
+    }
+
+    /// Start a session whose payload storage fails on request.
+    /// Available solely to deterministic downstream test builds.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub async fn start_with_disk_faults_for_test(
+        output_root: PathBuf,
+        config: TorrentSessionConfig,
+        faults: Arc<disk_faults::DiskFaults>,
+    ) -> Result<Self, TorrentError> {
+        use librqbit::storage::StorageFactoryExt;
+        let storage = disk_faults::FaultyStorageFactory(faults).boxed();
+        Self::start_internal(output_root, config, None, Some(storage)).await
     }
 
     /// Start a DHT session against only the supplied bootstrap nodes.
@@ -730,13 +747,14 @@ impl TorrentSession {
         config: TorrentSessionConfig,
         dht_bootstrap_addrs: Vec<SocketAddr>,
     ) -> Result<Self, TorrentError> {
-        Self::start_internal(output_root, config, Some(dht_bootstrap_addrs)).await
+        Self::start_internal(output_root, config, Some(dht_bootstrap_addrs), None).await
     }
 
     async fn start_internal(
         output_root: PathBuf,
         config: TorrentSessionConfig,
         test_dht_bootstrap_addrs: Option<Vec<SocketAddr>>,
+        test_storage: Option<librqbit::storage::BoxStorageFactory>,
     ) -> Result<Self, TorrentError> {
         if test_dht_bootstrap_addrs.is_some() {
             if config
@@ -761,7 +779,7 @@ impl TorrentSession {
             .transpose()?;
         std::fs::create_dir_all(&output_root).map_err(engine_error)?;
         let output_root = std::fs::canonicalize(output_root).map_err(engine_error)?;
-        let options = session_options(
+        let mut options = session_options(
             config.dht,
             config.pex,
             config.listen_port_range,
@@ -773,6 +791,7 @@ impl TorrentSession {
             config.max_known_peers_total,
             config.metainfo_max_bytes,
         );
+        options.default_storage_factory = test_storage;
         #[cfg(any(test, feature = "test-support"))]
         let inner = match test_dht_bootstrap_addrs {
             Some(addresses) => {
@@ -1026,7 +1045,8 @@ impl TorrentSession {
             .inner
             .add_torrent(AddTorrent::from_bytes(bytes), Some(options))
             .await
-            .map_err(engine_error)?;
+            // The whole chain: a full disk is only named at its end.
+            .map_err(|error| TorrentError::Engine(format!("{error:#}")))?;
         let handle = match response {
             AddTorrentResponse::Added(_, handle) => handle,
             // Never bind a new durable donor/root to a previous session handle.
@@ -1217,11 +1237,44 @@ pub struct RestoreDescriptor {
     pub layout: PayloadLayout,
 }
 
+/// A raw handle and how it was added, which a restart after an engine error
+/// needs to add it again.
+struct RegisteredTorrent {
+    handle: TorrentHandle,
+    config: TorrentAddConfig,
+    /// Why the last restart failed. It replaces the engine's older error,
+    /// which may no longer be true.
+    restart_error: Option<String>,
+    /// The engine no longer has this torrent: a restart removed it and could
+    /// not add it again. The handle still reports an error state, and another
+    /// restart can bring the torrent back. Its engine id is free for others
+    /// to take, so never address the engine by it.
+    lost: bool,
+}
+
+impl RegisteredTorrent {
+    fn metainfo(&self) -> Result<bytes::Bytes, TorrentError> {
+        self.handle
+            .inner
+            .with_metadata(|metadata| metadata.torrent_bytes.clone())
+            .map_err(engine_error)
+    }
+
+    fn new(handle: TorrentHandle, config: TorrentAddConfig) -> Self {
+        Self {
+            handle,
+            config,
+            restart_error: None,
+            lost: false,
+        }
+    }
+}
+
 /// Owns all raw handles for one maintained session, indexed only by engine
 /// identity and info hash. Raw handles never need to cross this boundary.
 pub struct TorrentRegistry {
     session: TorrentSession,
-    by_hash: HashMap<String, TorrentHandle>,
+    by_hash: HashMap<String, RegisteredTorrent>,
     id_to_hash: HashMap<usize, String>,
 }
 
@@ -1257,7 +1310,7 @@ impl TorrentRegistry {
         if self.by_hash.contains_key(&hash) {
             return Err(TorrentError::DuplicateEngineIdentity);
         }
-        let handle = self.session.add_metainfo(metainfo, config).await?;
+        let handle = self.session.add_metainfo(metainfo, config.clone()).await?;
         let identity = EngineIdentity {
             id: handle.id(),
             info_hash_v1: handle.info_hash(),
@@ -1270,11 +1323,21 @@ impl TorrentRegistry {
         }
         self.id_to_hash
             .insert(identity.id, identity.info_hash_v1.clone());
-        self.by_hash.insert(identity.info_hash_v1.clone(), handle);
+        self.by_hash.insert(
+            identity.info_hash_v1.clone(),
+            RegisteredTorrent::new(handle, config),
+        );
         Ok(identity)
     }
 
-    pub fn has_session_identity(&self, identity: &EngineIdentity) -> bool {
+    /// Whether this torrent is still this registry's to control: the engine
+    /// has it, or a later [`Self::restart_failed`] can bring it back.
+    pub fn is_controllable(&self, identity: &EngineIdentity) -> bool {
+        self.has_session_identity(identity)
+            || (self.handle(identity).is_some() && self.by_hash[&identity.info_hash_v1].lost)
+    }
+
+    fn has_session_identity(&self, identity: &EngineIdentity) -> bool {
         self.session
             .inner
             .get(TorrentIdOrHash::Id(identity.id))
@@ -1291,9 +1354,7 @@ impl TorrentRegistry {
     ) -> Result<Option<EngineIdentity>, TorrentError> {
         let id = TorrentIdOrHash::try_from(hash).map_err(engine_error)?;
         let Some(handle) = self.session.inner.get(id) else {
-            if let Some(stale) = self.by_hash.remove(hash) {
-                self.id_to_hash.remove(&stale.id());
-            }
+            self.forget(hash);
             return Ok(None);
         };
         let details = librqbit::Api::new(self.session.inner.clone(), None)
@@ -1317,7 +1378,15 @@ impl TorrentRegistry {
             .insert(identity.id, identity.info_hash_v1.clone());
         self.by_hash.insert(
             identity.info_hash_v1.clone(),
-            TorrentHandle { inner: handle },
+            RegisteredTorrent::new(
+                TorrentHandle { inner: handle },
+                // This is already the torrent's own folder.
+                TorrentAddConfig {
+                    output_root: Some(expected_folder.to_path_buf()),
+                    layout: PayloadLayout::PrivateRoot,
+                    ..Default::default()
+                },
+            ),
         );
         Ok(Some(identity))
     }
@@ -1341,20 +1410,18 @@ impl TorrentRegistry {
                 .selected_files
                 .map(|selected| engine_file_indexes(&descriptor.metainfo, &selected))
                 .transpose()?;
+            let config = TorrentAddConfig {
+                paused: true,
+                overwrite: true,
+                only_files,
+                preferred_id: descriptor.preferred_id,
+                output_root: descriptor.output_root,
+                layout: descriptor.layout,
+                ..Default::default()
+            };
             let handle = self
                 .session
-                .add_metainfo(
-                    descriptor.metainfo,
-                    TorrentAddConfig {
-                        paused: true,
-                        overwrite: true,
-                        only_files,
-                        preferred_id: descriptor.preferred_id,
-                        output_root: descriptor.output_root,
-                        layout: descriptor.layout,
-                        ..Default::default()
-                    },
-                )
+                .add_metainfo(descriptor.metainfo, config.clone())
                 .await?;
             let identity = EngineIdentity {
                 id: handle.id(),
@@ -1372,7 +1439,10 @@ impl TorrentRegistry {
             }
             self.id_to_hash
                 .insert(identity.id, identity.info_hash_v1.clone());
-            self.by_hash.insert(identity.info_hash_v1.clone(), handle);
+            self.by_hash.insert(
+                identity.info_hash_v1.clone(),
+                RegisteredTorrent::new(handle, config),
+            );
             restored.push(identity);
         }
         Ok(restored)
@@ -1392,31 +1462,150 @@ impl TorrentRegistry {
     }
 
     pub fn identity_by_hash(&self, hash: &str) -> Option<EngineIdentity> {
-        self.by_hash.get(hash).map(|handle| EngineIdentity {
-            id: handle.id(),
-            info_hash_v1: handle.info_hash(),
+        self.by_hash.get(hash).map(|torrent| EngineIdentity {
+            id: torrent.handle.id(),
+            info_hash_v1: torrent.handle.info_hash(),
         })
     }
 
-    pub async fn resume(&self, identity: &EngineIdentity) -> Result<(), TorrentError> {
-        let handle = self
-            .by_hash
+    fn handle(&self, identity: &EngineIdentity) -> Option<&TorrentHandle> {
+        self.by_hash
             .get(&identity.info_hash_v1)
+            .map(|torrent| &torrent.handle)
             .filter(|handle| handle.id() == identity.id)
+    }
+
+    fn forget(&mut self, hash: &str) {
+        self.by_hash.remove(hash);
+        self.id_to_hash.retain(|_, known| known != hash);
+    }
+
+    /// Replace a torrent whose engine state is an error with a fresh one,
+    /// paused, which checks its files again. Any other torrent is left alone.
+    /// Returns the torrent's identity, whose engine id may have changed.
+    ///
+    /// The engine's own restart does not serve: it refuses files that exist
+    /// unless the torrent was first added over existing files, and it goes
+    /// live when its check ends, refusing a pause until then.
+    ///
+    /// On failure the torrent stays in its error state, and this can be
+    /// called again.
+    pub async fn restart_failed(
+        &mut self,
+        identity: &EngineIdentity,
+    ) -> Result<EngineIdentity, TorrentError> {
+        let handle = self.handle(identity).ok_or(TorrentError::MissingHandle)?;
+        if handle.stats().phase != TorrentPhase::Error {
+            return Ok(identity.clone());
+        }
+        // Prove what can be proved while the engine still has the torrent.
+        let result = match self.check_files_can_reopen(identity) {
+            Ok(()) => self.add_again(identity).await,
+            Err(error) => Err(error),
+        };
+        if let (Err(error), Some(torrent)) = (&result, self.by_hash.get_mut(&identity.info_hash_v1))
+        {
+            torrent.restart_error = Some(display_safe_error(&error.to_string()));
+        }
+        result
+    }
+
+    /// The engine would create whatever is missing. If every file is gone the
+    /// volume is too, and the download would begin again on another disk.
+    fn check_files_can_reopen(&self, identity: &EngineIdentity) -> Result<(), TorrentError> {
+        let torrent = &self.by_hash[&identity.info_hash_v1];
+        let metainfo = torrent.metainfo()?;
+        let descriptor = inspect_metainfo(
+            &metainfo,
+            self.session.proxy_enabled,
+            self.session.dht_enabled,
+        )?;
+        let root = torrent.config.output_root.as_deref();
+        let root = root.unwrap_or(&self.session.output_root);
+        validate_existing_filesystem_paths(&metainfo, root, torrent.config.layout)?;
+        let folder = descriptor.output_folder(root, torrent.config.layout);
+        let mut found = false;
+        for (path, _) in &descriptor.files {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(folder.join(path))
+            {
+                Ok(_) => found = true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(engine_error(error)),
+            }
+        }
+        if !found {
+            return Err(TorrentError::Engine("the payload files are gone".into()));
+        }
+        Ok(())
+    }
+
+    async fn add_again(
+        &mut self,
+        identity: &EngineIdentity,
+    ) -> Result<EngineIdentity, TorrentError> {
+        let torrent = self
+            .by_hash
+            .get_mut(&identity.info_hash_v1)
             .ok_or(TorrentError::MissingHandle)?;
+        let metainfo = torrent.metainfo()?;
+        if !torrent.lost {
+            self.session.delete(&torrent.handle, false).await?;
+            self.id_to_hash.remove(&identity.id);
+        }
+        let id_is_free = self
+            .session
+            .inner
+            .get(TorrentIdOrHash::Id(identity.id))
+            .is_none();
+        let config = TorrentAddConfig {
+            paused: true,
+            overwrite: true,
+            only_files: torrent.handle.inner.only_files(),
+            preferred_id: id_is_free.then_some(identity.id),
+            ..torrent.config.clone()
+        };
+        match self
+            .session
+            .add_validated_metainfo(metainfo, config.clone())
+            .await
+        {
+            Ok(handle) => {
+                let identity = EngineIdentity {
+                    id: handle.id(),
+                    info_hash_v1: identity.info_hash_v1.clone(),
+                };
+                *torrent = RegisteredTorrent::new(handle, config);
+                self.id_to_hash
+                    .insert(identity.id, identity.info_hash_v1.clone());
+                Ok(identity)
+            }
+            Err(error) => {
+                torrent.lost = true;
+                Err(error)
+            }
+        }
+    }
+
+    /// Resume a paused torrent. One in an error state is refused; see
+    /// [`Self::restart_failed`].
+    pub async fn resume(&self, identity: &EngineIdentity) -> Result<(), TorrentError> {
+        let handle = self.handle(identity).ok_or(TorrentError::MissingHandle)?;
+        if handle.stats().phase == TorrentPhase::Error {
+            return Err(TorrentError::Engine("the torrent has failed".into()));
+        }
         if !handle.is_paused() {
             return Ok(());
         }
         self.session.resume(handle).await
     }
 
+    /// Pause a torrent. One in an error state has already stopped.
     pub async fn pause(&self, identity: &EngineIdentity) -> Result<(), TorrentError> {
-        let handle = self
-            .by_hash
-            .get(&identity.info_hash_v1)
-            .filter(|handle| handle.id() == identity.id)
-            .ok_or(TorrentError::MissingHandle)?;
-        if handle.is_paused() {
+        let handle = self.handle(identity).ok_or(TorrentError::MissingHandle)?;
+        if handle.is_paused() || handle.stats().phase == TorrentPhase::Error {
             return Ok(());
         }
         self.session.pause(handle).await
@@ -1427,41 +1616,43 @@ impl TorrentRegistry {
         identity: &EngineIdentity,
         delete_files: bool,
     ) -> Result<(), TorrentError> {
-        let handle = self
+        let torrent = self
             .by_hash
             .get(&identity.info_hash_v1)
-            .filter(|handle| handle.id() == identity.id)
-            .cloned()
+            .filter(|torrent| torrent.handle.id() == identity.id)
             .ok_or(TorrentError::MissingHandle)?;
+        let mut handle = torrent.handle.clone();
+        if torrent.lost {
+            if !delete_files {
+                self.forget(&identity.info_hash_v1);
+                return Ok(());
+            }
+            // Only the engine deletes payload, so it must have it back.
+            self.add_again(identity).await?;
+            handle = self.by_hash[&identity.info_hash_v1].handle.clone();
+        }
         self.session.delete(&handle, delete_files).await?;
-        self.by_hash.remove(&identity.info_hash_v1);
-        self.id_to_hash.remove(&identity.id);
+        self.forget(&identity.info_hash_v1);
         Ok(())
     }
 
     pub fn is_paused(&self, identity: &EngineIdentity) -> Option<bool> {
-        self.by_hash
-            .get(&identity.info_hash_v1)
-            .filter(|handle| handle.id() == identity.id)
-            .map(TorrentHandle::is_paused)
+        self.handle(identity).map(TorrentHandle::is_paused)
     }
 
     pub fn stats(&self, identity: &EngineIdentity) -> Option<TorrentStats> {
-        self.by_hash
-            .get(&identity.info_hash_v1)
-            .filter(|handle| handle.id() == identity.id)
-            .map(TorrentHandle::stats)
+        let mut stats = self.handle(identity)?.stats();
+        if let Some(cause) = &self.by_hash[&identity.info_hash_v1].restart_error {
+            stats.error = Some(cause.clone());
+        }
+        Some(stats)
     }
 
     pub async fn wait_until_initialized(
         &self,
         identity: &EngineIdentity,
     ) -> Result<(), TorrentError> {
-        let handle = self
-            .by_hash
-            .get(&identity.info_hash_v1)
-            .filter(|handle| handle.id() == identity.id)
-            .ok_or(TorrentError::MissingHandle)?;
+        let handle = self.handle(identity).ok_or(TorrentError::MissingHandle)?;
         handle.wait_until_initialized().await
     }
 
@@ -3143,5 +3334,156 @@ mod tests {
             "x".repeat(DISPLAY_SAFE_ERROR_MAX_BYTES * 4)
         ));
         assert_eq!(huge_url, "<redacted-url>");
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    fn metainfo(name: &str) -> Vec<u8> {
+        let mut metainfo = format!(
+            "d4:infod6:lengthi4e4:name{}:{name}12:piece lengthi16384e6:pieces20:",
+            name.len()
+        )
+        .into_bytes();
+        metainfo.extend_from_slice(&[1; 20]);
+        metainfo.extend_from_slice(b"ee");
+        metainfo
+    }
+
+    async fn add(registry: &mut TorrentRegistry, name: &str) -> EngineIdentity {
+        // As admission adds it.
+        let config = TorrentAddConfig {
+            paused: true,
+            ..Default::default()
+        };
+        registry
+            .add_committed(metainfo(name), config)
+            .await
+            .unwrap()
+    }
+
+    fn phase(registry: &TorrentRegistry, identity: &EngineIdentity) -> TorrentPhase {
+        registry.stats(identity).unwrap().phase
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_torrent_is_not_restarted_without_its_files() {
+        let root = tempfile::tempdir().unwrap();
+        let disk = Arc::new(disk_faults::DiskFaults::default());
+        disk.full.store(true, Ordering::SeqCst);
+        let session = TorrentSession::start_with_disk_faults_for_test(
+            root.path().to_path_buf(),
+            TorrentSessionConfig::default(),
+            disk.clone(),
+        )
+        .await
+        .unwrap();
+        let mut registry = TorrentRegistry::new(session.clone());
+        let identity = add(&mut registry, "a.bin").await;
+        registry
+            .wait_until_initialized(&identity)
+            .await
+            .unwrap_err();
+        registry.resume(&identity).await.unwrap_err();
+        disk.full.store(false, Ordering::SeqCst);
+
+        // The volume is gone, then comes back.
+        let payload = root.path().join("a.bin");
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::rename(&payload, &elsewhere).unwrap();
+        registry.restart_failed(&identity).await.unwrap_err();
+        assert!(!payload.exists(), "nothing may be created in its place");
+        assert!(registry.has_session_identity(&identity));
+        let stats = registry.stats(&identity).unwrap();
+        assert_eq!(stats.phase, TorrentPhase::Error);
+        // The disk is no longer full, so it must not be reported as full.
+        assert_eq!(
+            stats.error.unwrap(),
+            "torrent engine: the payload files are gone"
+        );
+        std::fs::rename(&elsewhere, &payload).unwrap();
+
+        assert_eq!(registry.restart_failed(&identity).await.unwrap(), identity);
+        assert_eq!(registry.is_paused(&identity), Some(true));
+        registry.wait_until_initialized(&identity).await.unwrap();
+        assert_eq!(phase(&registry, &identity), TorrentPhase::Paused);
+        registry.resume(&identity).await.unwrap();
+        assert_eq!(phase(&registry, &identity), TorrentPhase::Live);
+        registry.delete(&identity, true).await.unwrap();
+        assert!(!payload.exists());
+        session.stop().await;
+    }
+
+    /// With persistence, as the daemon runs it, on a state disk that fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_torrent_lost_by_a_restart_can_still_be_controlled() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let config = TorrentSessionConfig {
+            persistence_dir: Some(state.clone()),
+            ..Default::default()
+        };
+        let session = TorrentSession::start(root.path().join("payload"), config)
+            .await
+            .unwrap();
+        let mut registry = TorrentRegistry::new(session.clone());
+
+        // Folders where the engine writes its files make those writes fail.
+        let mut lost = Vec::new();
+        for name in ["kept.bin", "deleted.bin", "restarted.bin"] {
+            let hash = inspect_metainfo(&metainfo(name), false, false)
+                .unwrap()
+                .info_hash_v1;
+            let checked = state.join(format!("{hash}.bitv.tmp"));
+            std::fs::create_dir(&checked).unwrap();
+            let identity = add(&mut registry, name).await;
+            registry
+                .wait_until_initialized(&identity)
+                .await
+                .unwrap_err();
+            std::fs::remove_dir(&checked).unwrap();
+            lost.push(identity);
+        }
+        let database = state.join("session.json.tmp");
+        std::fs::create_dir(&database).unwrap();
+        for identity in &lost {
+            registry.restart_failed(identity).await.unwrap_err();
+            assert!(!registry.has_session_identity(identity));
+            assert!(registry.is_controllable(identity));
+            let stats = registry.stats(identity).unwrap();
+            assert_eq!(stats.phase, TorrentPhase::Error);
+            let cause = stats.error.unwrap();
+            assert!(cause.contains("os error"), "{cause}");
+            registry.pause(identity).await.unwrap();
+        }
+        std::fs::remove_dir(&database).unwrap();
+
+        // Another torrent takes the engine id one of them had.
+        let taken = TorrentAddConfig {
+            paused: true,
+            preferred_id: Some(lost[0].id),
+            ..Default::default()
+        };
+        let other = registry
+            .add_committed(metainfo("other.bin"), taken)
+            .await
+            .unwrap();
+        assert_eq!(other.id, lost[0].id);
+
+        let payload = root.path().join("payload");
+        registry.delete(&lost[0], false).await.unwrap();
+        assert!(payload.join("kept.bin").exists());
+        assert!(registry.has_session_identity(&other));
+        registry.delete(&lost[1], true).await.unwrap();
+        assert!(!payload.join("deleted.bin").exists());
+        let restarted = registry.restart_failed(&lost[2]).await.unwrap();
+        registry.wait_until_initialized(&restarted).await.unwrap();
+        registry.resume(&restarted).await.unwrap();
+        assert_eq!(phase(&registry, &restarted), TorrentPhase::Live);
+        registry.wait_until_initialized(&other).await.unwrap();
+        assert_eq!(registry.identities().len(), 2);
+        session.stop().await;
     }
 }

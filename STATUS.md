@@ -1,5 +1,25 @@
 # nzbd — Project Status
 
+## Torrents recover from an engine error — 2026-12-30 (no version bump)
+
+A torrent whose engine state became an error, for example on a full disk, was
+dead until Runner restarted. Three things kept it there. Runner dropped every
+later start as a repeat of the first. The engine still counted the torrent as
+running, so a resume did nothing. And the engine's own restart refuses files
+that exist, unless the torrent was restored when Runner started. A pause was
+refused as well.
+
+If such a restart did begin, the engine refused a pause until its disk check
+ended and then went live, while Runner showed the torrent as paused.
+
+Runner now replaces a failed torrent with a fresh, paused one that checks its
+files again, and holds the start until that check ends. The engine never runs a
+check that would go live by itself, so a pause always takes effect. A torrent
+that fails again without progress waits before its next restart, from 30 seconds
+up to an hour, because each one reads the whole payload. The queue shows it as
+downloading meanwhile. A pause by the user ends that wait. If all its files are
+gone it does not restart, because their volume is probably not mounted.
+
 ## Multi-file torrents get their own folder — 2026-12-30 (no version bump)
 
 A finished multi-file torrent showed "missing files" with every file present.
