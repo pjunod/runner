@@ -116,7 +116,7 @@ test('the open Display picker follows layout changes with the Marquee palette ac
         expect(flat(button.props.style)).toMatchObject({ minWidth: 48, minHeight: 48 });
       }
     } else {
-      expect(flat(trigger().props.style).minHeight).toBe(34);
+      expect(flat(trigger().props.style).minHeight).toBe(38);
       expect(flat(done.props.style).minHeight).toBe(38);
       for (const choice of choices) expect(flat(choice.props.style).minHeight).toBe(36);
     }
@@ -160,9 +160,12 @@ test('Marquee scrolls both lanes, volume rows and expanded job controls together
   jest.spyOn(NzbdClient.prototype, 'getFailureKeep').mockResolvedValue({ available: false, keep: false });
   await renderDashboard({ snapshot: { jobs: [job(1, 'downloading', { priority: 0 })], status }, setJobPriority, error: 'Action failed' });
 
-  const [feedback, queue] = tree.root.findAllByType(ScrollView);
-  expect(flat(feedback.props.style)).toMatchObject({ flexGrow: 0, maxHeight: '25%' });
-  expect(feedback.findAllByType(Text).some((n: any) => n.props.children === 'Action failed')).toBe(true);
+  const queue = tree.root.findByType(ScrollView);
+  const error = tree.root.findByProps({ children: 'Action failed' });
+  expect(error.props.numberOfLines).toBe(2);
+  const retry = tree.root.findAllByType(Pressable).find((button: any) =>
+    button.findAllByType(Text).some((text: any) => text.props.children === 'Retry'));
+  expect(flat(retry.props.style)).toMatchObject({ minWidth: 48, minHeight: 48 });
   expect(queue.findAll((n: any) => n.props.accessibilityRole === 'tablist')).toHaveLength(0);
   for (const label of ['Display settings', 'Pause downloads', 'Pause post-processing', 'Add', 'Server']) {
     expect(queue.findByProps({ accessibilityLabel: label }).props.disabled).toBeFalsy();
@@ -179,7 +182,10 @@ test('Marquee scrolls both lanes, volume rows and expanded job controls together
   await act(async () => high.props.onPress());
   expect(setJobPriority).toHaveBeenCalledWith(1, 50);
   expect(queue.findAllByProps({ accessibilityLabel: 'Dismiss message' })).toHaveLength(0);
-  expect(feedback.findByProps({ accessibilityLabel: 'Dismiss message' })).toBeDefined();
+  const dismiss = tree.root.findByProps({ accessibilityLabel: 'Dismiss message' });
+  expect(flat(dismiss.props.style)).toMatchObject({ minWidth: 48, minHeight: 48 });
+  expect(dismiss.findByType(Text).props.numberOfLines).toBe(2);
+  expect(dismiss.props.accessibilityHint).toContain('High'.toLowerCase());
   expect(queue.findByProps({ accessibilityLabel: 'Pause' })).toBeDefined();
 });
 

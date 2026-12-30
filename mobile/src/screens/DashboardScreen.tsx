@@ -305,10 +305,10 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
     <>
       {error ? (
         <View style={styles.errorBanner}>
-          <Text accessibilityLiveRegion="polite" style={styles.errorText}>
+          <Text accessibilityLiveRegion="polite" numberOfLines={marquee ? 2 : undefined} style={styles.errorText}>
             {error}
           </Text>
-          <Pressable accessibilityRole="button" onPress={() => void refresh()}>
+          <Pressable accessibilityRole="button" style={marquee && styles.retryTarget} onPress={() => void refresh()}>
             <Text style={styles.retryText}>Retry</Text>
           </Pressable>
         </View>
@@ -317,10 +317,11 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Dismiss message"
+          accessibilityHint={marquee ? notice : undefined}
           onPress={() => setNotice(null)}
-          style={styles.notice}
+          style={[styles.notice, marquee && styles.retryTarget]}
         >
-          <Text accessibilityLiveRegion="polite" style={styles.noticeText}>
+          <Text accessibilityLiveRegion="polite" numberOfLines={marquee ? 2 : undefined} ellipsizeMode={marquee ? "middle" : undefined} style={styles.noticeText}>
             {notice}
           </Text>
         </Pressable>
@@ -347,11 +348,7 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
           setSeedEditor(null);
         }} /> : null}
       {!scrollHeader && header}
-      {scrollHeader && (error || notice) ? (
-        <ScrollView style={styles.queueFeedback} keyboardShouldPersistTaps="handled">
-          {feedback}
-        </ScrollView>
-      ) : feedback}
+      {feedback}
       {!scrollHeader && guard}
       {!bottomTabs ? sectionTabs : null}
       {!scrollHeader && overview}
@@ -1399,7 +1396,7 @@ export const makeStyles = (theme: Theme) =>
       maxWidth: '100%',
     },
     queuePausedText: { color: theme.warning, fontSize: 12, fontWeight: '700' },
-    queueFeedback: { flexGrow: 0, maxHeight: '25%' },
+    retryTarget: { ...marqueeTarget, justifyContent: 'center' },
     errorBanner: {
       paddingHorizontal: 18,
       paddingVertical: 10,
