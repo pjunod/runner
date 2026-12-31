@@ -611,9 +611,15 @@ mod tests {
             release: tokio::sync::Notify::new(),
         });
         let _registered = RegisteredGate::new(NODE, gate.clone());
+        // The lease must outlast the store's shutdown on a slow machine. An
+        // expired one demotes the leader by design.
+        let cfg = ElectionCfg {
+            takeover_after: Duration::from_secs(60),
+            ..cfg(NODE, 0)
+        };
         let mut view = spawn_replicated_election(
             layout,
-            cfg(NODE, 0),
+            cfg,
             control.clone(),
             "boot".into(),
             cancel.clone(),

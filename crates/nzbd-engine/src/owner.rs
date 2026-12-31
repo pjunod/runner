@@ -1400,6 +1400,9 @@ pub(crate) struct Owner {
     dest_dir: PathBuf,
     pub(crate) artifacts: Arc<nzbd_state::artifacts::Inventory>,
     torrent_payload_roots: Vec<PathBuf>,
+    /// The torrent roots with their links resolved at startup, when the
+    /// torrent session resolves its own. Payload paths come from there.
+    resolved_torrent_roots: Vec<PathBuf>,
     /// Configured payload roots (completed, failed, category destinations)
     /// that startup reconciles alongside the recorded ones, so every
     /// configured root is a reconciled root even before a row names it.
@@ -1654,7 +1657,9 @@ impl Owner {
             }
 
             // Payload roots and lifecycle reconciliation are runtime work.
-            // Only state-volume metadata is touched before the owner exists.
+            // Only state-volume metadata is touched before the owner exists,
+            // besides resolving the links of enabled torrent folders, which
+            // the torrent session also does before the API is up.
             // Legacy phase-1 global journal: fold once, then retire it.
             let legacy = FsJournal::open(state_dir)?;
             let mut replayed = legacy
@@ -1934,6 +1939,7 @@ impl Owner {
             dest_dir,
             configured_payload_roots: Vec::new(),
             artifacts,
+            resolved_torrent_roots: crate::torrent_runtime::resolve_roots(&torrent_payload_roots),
             torrent_payload_roots,
             engine_tx,
             tracker,
@@ -4525,6 +4531,7 @@ impl Owner {
                     .job(job)
                     .and_then(|record| record.torrent.as_ref())
                     .and_then(|torrent| torrent.removal_intent);
+                let allowed_roots = self.allowed_torrent_roots();
                 let torrent_command = self.state.job_mut(job).and_then(|record| {
                     let torrent = record.torrent.as_mut()?;
                     torrent.removal_intent = Some(TorrentRemovalIntent {
@@ -4535,7 +4542,7 @@ impl Owner {
                         delete_data: delete_files,
                         content_path: torrent.content_path.clone(),
                         files: torrent.files.clone(),
-                        allowed_roots: self.torrent_payload_roots.clone(),
+                        allowed_roots,
                     })
                 });
                 if let Some(command) = torrent_command {
@@ -10677,13 +10684,14 @@ impl Owner {
             };
             let terminal_failure = matches!(&fact, BackendFact::Failed { .. });
             let latest = self.torrent_progress.get(&job_id).cloned();
+            let allowed_roots = self.allowed_torrent_roots();
             if let Some(job) = self.state.job_mut(job_id) {
                 let outcome = crate::torrent_runtime::reconcile_fact_with_roots(
                     job,
                     fact,
                     latest.as_ref(),
                     unix_now(),
-                    &self.torrent_payload_roots,
+                    &allowed_roots,
                 );
                 self.dirty |= outcome.durable_changed;
                 if terminal_failure && !crate::torrent_acquisitions::is_managed_seed(job) {
@@ -10708,6 +10716,14 @@ impl Owner {
                 }
             }
         }
+    }
+
+    /// Every folder a torrent payload may be in, by its configured name and
+    /// with its links resolved.
+    fn allowed_torrent_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.torrent_payload_roots.clone();
+        roots.extend(self.resolved_torrent_roots.iter().cloned());
+        roots
     }
 
     /// The configured folder that holds a torrent's payload, under its

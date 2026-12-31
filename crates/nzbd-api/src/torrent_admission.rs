@@ -3262,6 +3262,16 @@ mod tests {
     }
 
     async fn service(tmp: &tempfile::TempDir) -> (TorrentAdmissionService, EngineHandle) {
+        let root = std::fs::canonicalize(tmp.path()).unwrap().join("payload");
+        service_with_root(tmp, root).await
+    }
+
+    /// The engine gets the root as configured, and the session resolves it,
+    /// as in the daemon.
+    async fn service_with_root(
+        tmp: &tempfile::TempDir,
+        root: PathBuf,
+    ) -> (TorrentAdmissionService, EngineHandle) {
         let state = tmp.path().join("state");
         let mut config = EngineConfig::single_node(
             vec![],
@@ -3270,13 +3280,11 @@ mod tests {
             Tuning::default(),
             None,
         );
-        config.torrent_payload_roots =
-            vec![std::fs::canonicalize(tmp.path()).unwrap().join("payload")];
+        config.torrent_payload_roots = vec![root.clone()];
         let engine = Engine::spawn(config).await.unwrap();
-        let session =
-            TorrentSession::start(tmp.path().join("payload"), TorrentSessionConfig::default())
-                .await
-                .unwrap();
+        let session = TorrentSession::start(root, TorrentSessionConfig::default())
+            .await
+            .unwrap();
         (
             TorrentAdmissionService::new(engine.clone(), session, state, false, false),
             engine,
@@ -3930,6 +3938,70 @@ mod tests {
         })
         .await;
         second_run.shutdown().await;
+        engine.shutdown().await;
+        executor.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn torrent_under_a_symlinked_root_finishes_restores_and_is_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let volume = std::fs::canonicalize(tmp.path()).unwrap().join("volume");
+        std::fs::create_dir(&volume).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&volume, &link).unwrap();
+        let root = link.join("films");
+        let files: [PayloadFile; 1] = [(&["movie.mkv"], b"feature")];
+
+        let (first_run, engine) = service_with_root(&tmp, root.clone()).await;
+        let accepted = first_run
+            .admit_raw(
+                multi_file_metainfo("Linked.Release", &files),
+                AddOpts::default(),
+            )
+            .await
+            .unwrap();
+        let folder = volume.join("films/Linked.Release");
+        let movie = folder.join("movie.mkv");
+        wait_for("allocated files", async || movie.is_file()).await;
+        first_run.shutdown().await;
+        engine.shutdown().await;
+        std::fs::write(&movie, files[0].1).unwrap();
+
+        let (second_run, engine) = service_with_root(&tmp, root.clone()).await;
+        second_run.recover_active().await.unwrap();
+        let executor = second_run.spawn_backend_executor().unwrap();
+        let record = async |engine: &EngineHandle| {
+            let job = engine.export_job(accepted.id).await.unwrap();
+            job.and_then(|job| job.torrent)
+        };
+        wait_for("a ready torrent", async || {
+            record(&engine).await.unwrap().ready_at_unix.is_some()
+        })
+        .await;
+        assert_eq!(
+            record(&engine).await.unwrap().content_path,
+            Some(folder.clone())
+        );
+        second_run.shutdown().await;
+        engine.shutdown().await;
+        executor.await.unwrap();
+
+        let (third_run, engine) = service_with_root(&tmp, root).await;
+        third_run.recover_active().await.unwrap();
+        assert!(third_run
+            .associations
+            .lock()
+            .await
+            .contains_key(&accepted.id));
+        let executor = third_run.spawn_backend_executor().unwrap();
+        assert!(engine.delete_job(accepted.id, true).await.unwrap());
+        wait_for("the deleted torrent", async || {
+            record(&engine).await.is_none()
+        })
+        .await;
+        assert!(!movie.exists());
+        third_run.shutdown().await;
         engine.shutdown().await;
         executor.await.unwrap();
     }
