@@ -1230,7 +1230,7 @@ impl TorrentAdmissionService {
             removal_intent: None,
             removal_outcome: None,
             removal_confirmed_at_unix: None,
-            payload_root_inode: None,
+            created_payload: None,
             stop_reason: None,
             files: descriptor
                 .files
@@ -1396,13 +1396,16 @@ impl TorrentAdmissionService {
         }
         let layout = payload_layout(&job);
         let output_folder = descriptor.output_folder(&record.payload_root, layout);
-        let mut created_in = None;
+        let mut created = None;
         let mut registry = self.registry.lock().await;
         let identity = if let Some(identity) =
             registry.recover_committed(&record.info_hash_v1, &output_folder)?
         {
             identity
         } else {
+            // The engine creates the root if it is missing.
+            let _ = std::fs::create_dir_all(&record.payload_root);
+            let root = path_identity(&record.payload_root);
             let identity = registry
                 .add_committed(
                     bytes,
@@ -1416,7 +1419,10 @@ impl TorrentAdmissionService {
                     },
                 )
                 .await?;
-            created_in = root_inode(&record.payload_root);
+            // Unless a disk was mounted there meanwhile.
+            if root.is_some() && root == path_identity(&record.payload_root) {
+                created = path_identity(&descriptor.content_path(&record.payload_root, layout));
+            }
             identity
         };
         let engine_uploaded_origin = upload_origin(&registry, &identity);
@@ -1439,9 +1445,9 @@ impl TorrentAdmissionService {
             },
         );
         drop(registry);
-        if let Some(inode) = created_in {
+        if let Some(payload) = created {
             if !matches!(
-                self.engine.record_payload_created(id, inode).await,
+                self.engine.record_payload_created(id, payload).await,
                 Ok(true)
             ) {
                 tracing::warn!(
@@ -2399,30 +2405,32 @@ fn payload_exists(content_path: &Path, files: &[PathBuf]) -> bool {
     }
 }
 
-/// Tells a payload root from another volume mounted over it, or from the folder
-/// left in its place when its volume is not mounted. The device number does not
-/// serve, because it can change when the computer restarts.
-fn root_inode(payload_root: &Path) -> Option<u64> {
-    let found = std::fs::metadata(payload_root).ok()?;
+/// What is at a path now, or `None` if that cannot be told.
+fn path_identity(path: &Path) -> Option<nzbd_types::PathIdentity> {
+    let found = std::fs::metadata(path).ok()?;
+    let created = found.created().ok();
+    let created = created.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
     #[cfg(unix)]
-    let inode = std::os::unix::fs::MetadataExt::ino(&found);
+    let inode = Some(std::os::unix::fs::MetadataExt::ino(&found));
     #[cfg(not(unix))]
-    let inode = {
-        let _ = found;
-        0
+    let inode = None;
+    let identity = nzbd_types::PathIdentity {
+        inode,
+        created_unix_ns: created.and_then(|age| u64::try_from(age.as_nanos()).ok()),
     };
-    Some(inode)
+    (identity.inode.is_some() || identity.created_unix_ns.is_some()).then_some(identity)
 }
 
 /// Whether the files of an unfinished torrent are its own: the engine created
-/// them all, and their folder is still the same. The engine refuses to write
-/// over files that were there before, but the row stays. Verified data proves
-/// nothing, because the disk check also counts data that was already there.
-fn owns_unfinished_payload(job: &nzbd_types::Job) -> bool {
+/// them all, and what is at `content_path` is still the same. The engine
+/// refuses to write over files that were there before, but the row stays.
+/// Verified data proves nothing, because the disk check also counts data that
+/// was already there.
+fn owns_unfinished_payload(job: &nzbd_types::Job, content_path: &Path) -> bool {
     payload_layout(job) == PayloadLayout::PrivateRoot
         || job.torrent.as_ref().is_some_and(|torrent| {
-            torrent.payload_root_inode.is_some()
-                && torrent.payload_root_inode == root_inode(&torrent.payload_root)
+            torrent.created_payload.is_some()
+                && torrent.created_payload == path_identity(content_path)
         })
 }
 
@@ -2489,6 +2497,24 @@ async fn quiet_failed_removal(registry: &TorrentRegistry, association: &mut Asso
     }
 }
 
+/// Whether the engine's torrent with this hash belongs to another job. The job
+/// that has it has its folder too. An association whose torrent is gone from
+/// the engine proves nothing.
+fn another_job_has(
+    job: JobId,
+    hash: &str,
+    registry: &TorrentRegistry,
+    associations: &HashMap<JobId, Association>,
+) -> bool {
+    associations.iter().any(|(other, association)| {
+        *other != job
+            && association.identity.info_hash_v1 == hash
+            && registry
+                .identity_at(hash, &association.content_path)
+                .is_some()
+    })
+}
+
 async fn apply_remove(
     job: JobId,
     delete_data: bool,
@@ -2508,23 +2534,20 @@ async fn apply_remove(
     // Find the torrent again before anything is done to it. Its engine id may
     // have changed, and the same torrent may since have been added for another
     // job, in the same folder or in another one.
-    let claimed_elsewhere = |hash: &str, associations: &HashMap<JobId, Association>| {
-        associations
-            .iter()
-            .any(|(other, association)| *other != job && association.identity.info_hash_v1 == hash)
-    };
     if let Some(association) = associations.get(&job) {
-        let hash = association.identity.info_hash_v1.clone();
+        let hash = &association.identity.info_hash_v1;
         let current = registry
-            .identity_at(&hash, &association.content_path)
-            .filter(|_| !claimed_elsewhere(&hash, &associations));
+            .identity_at(hash, &association.content_path)
+            .filter(|_| !another_job_has(job, hash, &registry, &associations));
         match current {
             Some(identity) if identity == association.identity => {}
             Some(identity) => associations.get_mut(&job).unwrap().reattach(identity),
-            // Already gone, which the registry confirms below.
-            None if !delete_data && registry.identity_by_hash(&hash).is_none() => {}
             None => {
                 associations.remove(&job);
+                if !delete_data {
+                    // The engine has nothing of this job.
+                    return removed(RemovalOutcome::DataKept);
+                }
             }
         }
     }
@@ -2559,7 +2582,7 @@ async fn apply_remove(
             let unclaimed = registry
                 .identity_by_hash(hash)
                 .is_some_and(|identity| registry.is_controllable(&identity))
-                && !claimed_elsewhere(hash, &associations);
+                && !another_job_has(job, hash, &registry, &associations);
             if unclaimed {
                 return retry;
             }
@@ -2584,7 +2607,7 @@ async fn apply_remove(
     // because their volume is not mounted, nothing is deleted and nothing may
     // be reported as deleted.
     let delete_data = delete_data
-        && (saved.content_path.is_some() || owns_unfinished_payload(&row))
+        && (saved.content_path.is_some() || owns_unfinished_payload(&row, &content_path))
         && !payload_is_shared(job, &content_path, &files, &associations)
         && (payload_exists(&content_path, &files)
             || saved
@@ -3840,16 +3863,25 @@ mod tests {
         let folder = tmp.path().join("payload/Unfinished.Release");
         let id = admit_unfinished(&service, &folder).await;
         let mut job = engine.export_job(id).await.unwrap().unwrap();
-        assert!(owns_unfinished_payload(&job));
+        assert!(owns_unfinished_payload(&job, &folder));
+        // Another disk can have the same inode at this path.
+        let created = job.torrent.as_ref().unwrap().created_payload.unwrap();
+        if let Some(at) = created.created_unix_ns {
+            job.torrent.as_mut().unwrap().created_payload = Some(nzbd_types::PathIdentity {
+                created_unix_ns: Some(at + 1),
+                ..created
+            });
+            assert!(!owns_unfinished_payload(&job, &folder));
+        }
         // A row from an earlier version, even with verified data.
         let torrent = job.torrent.as_mut().unwrap();
-        torrent.payload_root_inode = None;
+        torrent.created_payload = None;
         torrent.downloaded_bytes = 1;
-        assert!(!owns_unfinished_payload(&job));
+        assert!(!owns_unfinished_payload(&job, &folder));
         // A managed seed's folder belongs to it alone.
         let private = nzbd_engine::torrent_acquisitions::OWNED_SEED_PARAM;
         job.params.push((private.into(), "1".into()));
-        assert!(owns_unfinished_payload(&job));
+        assert!(owns_unfinished_payload(&job, &folder));
         service.shutdown().await;
         engine.shutdown().await;
     }
@@ -3900,9 +3932,9 @@ mod tests {
 
             let expected = match (claimed, delete_data) {
                 (true, true) => removed(id, RemovalOutcome::DataDeleted),
-                (true, false) => removed(id, RemovalOutcome::DataKept),
+                (_, false) => removed(id, RemovalOutcome::DataKept),
                 // Another job is about to claim it, so this one waits.
-                (false, _) => BackendFact::Stopped {
+                (false, true) => BackendFact::Stopped {
                     job: id,
                     reason: StopReason::Transient,
                 },
@@ -3912,6 +3944,39 @@ mod tests {
             assert!(their_folder.join("info.nfo").is_file());
             assert!(their_folder.join("Subs/en.srt").is_file());
             assert_eq!(service.registry.lock().await.identities(), [theirs]);
+            service.shutdown().await;
+            engine.shutdown().await;
+        }
+    }
+
+    /// The reverse: a job whose torrent is gone does not keep the engine's
+    /// torrent from the job that has it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_removal_is_not_misled_by_a_job_that_lost_the_same_torrent() {
+        for delete_data in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let folder = tmp.path().join("payload/Unfinished.Release");
+            let (service, engine) = service(&tmp).await;
+            let id = admit_unfinished(&service, &folder).await;
+            {
+                let mut associations = service.associations.lock().await;
+                let lost = Association {
+                    content_path: tmp.path().join("payload/elsewhere"),
+                    ..associations[&id].clone()
+                };
+                associations.insert(JobId(99), lost);
+            }
+            let outcome = if delete_data {
+                RemovalOutcome::DataDeleted
+            } else {
+                RemovalOutcome::DataKept
+            };
+            assert_eq!(
+                remove(&service, id, delete_data).await,
+                removed(id, outcome)
+            );
+            assert_eq!(folder.exists(), !delete_data);
+            assert!(service.registry.lock().await.identities().is_empty());
             service.shutdown().await;
             engine.shutdown().await;
         }

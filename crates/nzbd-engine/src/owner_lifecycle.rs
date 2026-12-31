@@ -81,7 +81,7 @@ impl Owner {
             }
             QueueCommand::RecordPayloadCreated {
                 job,
-                root_inode,
+                payload,
                 reply,
             } => {
                 // Not a commit barrier: if a crash loses this, the files are
@@ -91,7 +91,7 @@ impl Owner {
                     .flatten();
                 let recorded = torrent.is_some();
                 if let Some(torrent) = torrent {
-                    torrent.payload_root_inode = Some(root_inode);
+                    torrent.created_payload = Some(payload);
                     self.dirty = true;
                 }
                 let _ = reply.send(recorded);

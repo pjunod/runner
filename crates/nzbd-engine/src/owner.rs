@@ -400,10 +400,10 @@ pub(crate) enum QueueCommand {
         job: JobId,
         reply: oneshot::Sender<bool>,
     },
-    /// See [`nzbd_types::TorrentRecord::payload_root_inode`].
+    /// See [`nzbd_types::TorrentRecord::created_payload`].
     RecordPayloadCreated {
         job: JobId,
-        root_inode: u64,
+        payload: nzbd_types::PathIdentity,
         reply: oneshot::Sender<bool>,
     },
     SyncManagedSeedKeep {

@@ -20,14 +20,19 @@ same way, and deleted without the engine.
 
 Files that are not the torrent's own are kept. If a torrent is added over files
 that exist, the engine refuses it but its row stays. So Runner now records when
-the engine has created all of a torrent's files itself, with the inode of the
-torrent folder. Without that record, or if another volume is mounted over the
-folder, an unfinished torrent never deletes files. One from an earlier version
-has no record, so deleting it with data removes the row and keeps its files,
-which must then be deleted by hand. The same happens on a file system whose
-inodes change when it is mounted again. No torrent deletes files that another
-loaded torrent uses, or touches the same torrent of another job. The history record says whether data was deleted or kept, and the web UI
-no longer says it was deleted before that is known.
+the engine has created all of a torrent's files itself, with the inode and
+creation time of the torrent's own folder or single file. An unfinished torrent
+without that record deletes no files, nor does one whose folder is no longer the
+same, for example because another disk is mounted there. Three cases follow from
+this. An unfinished torrent from an earlier version has no record, a file system
+may change its inodes when it is mounted again, and a folder may have been
+replaced by a copy. Deleting such a torrent with data removes the row and keeps
+the files, which must then be deleted by hand.
+
+No torrent deletes files that another loaded torrent uses. If two jobs have the
+same torrent in different folders, removing one leaves the other alone. The
+history record says whether data was deleted or kept, and the web UI no longer
+says it was deleted before that is known.
 
 Runner also reported data as deleted when it was not, because the engine only
 logs a file it cannot delete. Runner now looks for the files afterwards. If any

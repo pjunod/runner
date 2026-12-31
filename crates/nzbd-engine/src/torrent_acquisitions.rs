@@ -380,15 +380,15 @@ pub fn preparation_hold(job: &Job, control: &nzbd_types::JobControl) -> bool {
 }
 impl crate::EngineHandle {
     /// Record that the engine created every payload file of a torrent itself.
-    /// See [`nzbd_types::TorrentRecord::payload_root_inode`].
+    /// See [`nzbd_types::TorrentRecord::created_payload`].
     pub async fn record_payload_created(
         &self,
         job: JobId,
-        root_inode: u64,
+        payload: nzbd_types::PathIdentity,
     ) -> Result<bool, crate::EngineError> {
         self.roundtrip_bool(|reply| crate::owner::QueueCommand::RecordPayloadCreated {
             job,
-            root_inode,
+            payload,
             reply,
         })
         .await
