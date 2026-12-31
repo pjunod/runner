@@ -400,6 +400,12 @@ pub(crate) enum QueueCommand {
         job: JobId,
         reply: oneshot::Sender<bool>,
     },
+    /// See [`nzbd_types::TorrentRecord::payload_root_inode`].
+    RecordPayloadCreated {
+        job: JobId,
+        root_inode: u64,
+        reply: oneshot::Sender<bool>,
+    },
     SyncManagedSeedKeep {
         donor: JobId,
         reply: oneshot::Sender<bool>,
@@ -2673,6 +2679,7 @@ impl Owner {
             command @ (QueueCommand::NoteSeedKeepBlock { .. }
             | QueueCommand::RearmSeedKeepCleared { .. }
             | QueueCommand::SyncManagedSeedKeep { .. }
+            | QueueCommand::RecordPayloadCreated { .. }
             | QueueCommand::BeginManagedSeedRetirement { .. }
             | QueueCommand::CompleteManagedSeedRetirement { .. }
             | QueueCommand::ClaimNativeFailureCleanup { .. }
@@ -10620,8 +10627,12 @@ impl Owner {
                             .job_mut(*job)
                             .and_then(|record| record.torrent.as_mut())
                         {
-                            torrent.removal_outcome = Some(disposition);
-                            torrent.removal_confirmed_at_unix = Some(unix_now());
+                            // A repeated removal finds nothing left to
+                            // delete, which does not undo the deletion.
+                            if torrent.removal_outcome != Some(TorrentPayloadDisposition::Deleted) {
+                                torrent.removal_outcome = Some(disposition);
+                                torrent.removal_confirmed_at_unix = Some(unix_now());
+                            }
                             if let Some(row) = self.state.job_mut(*job) {
                                 if let Some(mut marker) =
                                     crate::torrent_acquisitions::seed_retirement(row)

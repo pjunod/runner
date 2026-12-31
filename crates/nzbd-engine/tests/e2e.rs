@@ -92,7 +92,7 @@ fn dormant_torrent_job() -> nzbd_types::Job {
             removal_intent: None,
             removal_outcome: None,
             removal_confirmed_at_unix: None,
-            payload_was_new: None,
+            payload_root_inode: None,
             stop_reason: None,
             files: Vec::new(),
             total_bytes: 42,

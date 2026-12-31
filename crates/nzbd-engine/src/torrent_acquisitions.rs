@@ -379,6 +379,20 @@ pub fn preparation_hold(job: &Job, control: &nzbd_types::JobControl) -> bool {
             ))
 }
 impl crate::EngineHandle {
+    /// Record that the engine created every payload file of a torrent itself.
+    /// See [`nzbd_types::TorrentRecord::payload_root_inode`].
+    pub async fn record_payload_created(
+        &self,
+        job: JobId,
+        root_inode: u64,
+    ) -> Result<bool, crate::EngineError> {
+        self.roundtrip_bool(|reply| crate::owner::QueueCommand::RecordPayloadCreated {
+            job,
+            root_inode,
+            reply,
+        })
+        .await
+    }
     pub async fn sync_managed_seed_keep(&self, donor: JobId) -> Result<bool, crate::EngineError> {
         self.roundtrip_bool(|reply| crate::owner::QueueCommand::SyncManagedSeedKeep {
             donor,

@@ -19,12 +19,14 @@ data, the files are found from the saved record and `.torrent`, checked in the
 same way, and deleted without the engine.
 
 Files that are not the torrent's own are kept. If a torrent is added over files
-that exist, the engine refuses it but its row stays, so admission now records
-whether any of its files were already there. Until such a torrent finishes, it
-never deletes them. An unfinished torrent from an earlier version has no such
-record, so deleting it with data removes the row and keeps its files, which must
-then be deleted by hand. No torrent deletes files that another loaded torrent
-uses. The history record says whether data was deleted or kept, and the web UI
+that exist, the engine refuses it but its row stays. So Runner now records when
+the engine has created all of a torrent's files itself, with the inode of the
+torrent folder. Without that record, or if another volume is mounted over the
+folder, an unfinished torrent never deletes files. One from an earlier version
+has no record, so deleting it with data removes the row and keeps its files,
+which must then be deleted by hand. The same happens on a file system whose
+inodes change when it is mounted again. No torrent deletes files that another
+loaded torrent uses, or touches the same torrent of another job. The history record says whether data was deleted or kept, and the web UI
 no longer says it was deleted before that is known.
 
 Runner also reported data as deleted when it was not, because the engine only

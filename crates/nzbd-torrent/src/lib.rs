@@ -1499,6 +1499,26 @@ impl TorrentRegistry {
         })
     }
 
+    /// The torrent that this process can control and that has its payload at
+    /// `content_path`, as given by [`MetainfoDescriptor::content_path`]. As in
+    /// [`Self::recover_committed`], the hash alone proves nothing, because
+    /// another job can have the same torrent in another folder.
+    pub fn identity_at(&self, hash: &str, content_path: &Path) -> Option<EngineIdentity> {
+        let identity = self.identity_by_hash(hash)?;
+        let torrent = self.by_hash.get(hash)?;
+        let descriptor = inspect_metainfo(
+            &torrent.metainfo().ok()?,
+            self.session.proxy_enabled,
+            self.session.dht_enabled,
+        )
+        .ok()?;
+        let root = torrent.config.output_root.as_deref();
+        let root = root.unwrap_or(&self.session.output_root);
+        (self.is_controllable(&identity)
+            && descriptor.content_path(root, torrent.config.layout) == content_path)
+            .then_some(identity)
+    }
+
     fn handle(&self, identity: &EngineIdentity) -> Option<&TorrentHandle> {
         self.by_hash
             .get(&identity.info_hash_v1)

@@ -177,10 +177,12 @@ pub struct TorrentRecord {
     /// Stable terminal-history key captured with `removal_outcome`.
     #[serde(default)]
     pub removal_confirmed_at_unix: Option<i64>,
-    /// Whether none of the payload files were there at admission, so any
-    /// found later are this torrent's. Absent in rows from earlier versions.
+    /// Inode of the payload root, set once the engine has created every
+    /// payload file there itself. Until then, and in rows from earlier
+    /// versions, files found there may be someone else's. A volume mounted
+    /// over the root since then has another inode, and other files.
     #[serde(default)]
-    pub payload_was_new: Option<bool>,
+    pub payload_root_inode: Option<u64>,
     pub files: Vec<TorrentFileRecord>,
     pub total_bytes: u64,
     pub selected_bytes: u64,

@@ -1183,14 +1183,6 @@ impl TorrentAdmissionService {
             None
         };
         TorrentSession::validate_metainfo_filesystem(&bytes, &payload_root)?;
-        let payload_was_new = {
-            let layout = PayloadLayout::SharedRoot;
-            let files = descriptor.files.iter().map(|(path, _)| path.clone());
-            !payload_exists(
-                &descriptor.content_path(&payload_root, layout),
-                &files.collect::<Vec<_>>(),
-            )
-        };
         let job = match pending {
             Some(job) => job,
             None => {
@@ -1238,7 +1230,7 @@ impl TorrentAdmissionService {
             removal_intent: None,
             removal_outcome: None,
             removal_confirmed_at_unix: None,
-            payload_was_new: Some(payload_was_new),
+            payload_root_inode: None,
             stop_reason: None,
             files: descriptor
                 .files
@@ -1404,23 +1396,28 @@ impl TorrentAdmissionService {
         }
         let layout = payload_layout(&job);
         let output_folder = descriptor.output_folder(&record.payload_root, layout);
+        let mut created_in = None;
         let mut registry = self.registry.lock().await;
         let identity = if let Some(identity) =
             registry.recover_committed(&record.info_hash_v1, &output_folder)?
         {
             identity
         } else {
-            registry
+            let identity = registry
                 .add_committed(
                     bytes,
                     TorrentAddConfig {
                         paused: true,
                         output_root: Some(record.payload_root.clone()),
                         layout,
+                        // The engine then creates every file itself, or fails.
+                        overwrite: false,
                         ..Default::default()
                     },
                 )
-                .await?
+                .await?;
+            created_in = root_inode(&record.payload_root);
+            identity
         };
         let engine_uploaded_origin = upload_origin(&registry, &identity);
         self.associations.lock().await.insert(
@@ -1441,6 +1438,19 @@ impl TorrentAdmissionService {
                 error_emitted: false,
             },
         );
+        drop(registry);
+        if let Some(inode) = created_in {
+            if !matches!(
+                self.engine.record_payload_created(id, inode).await,
+                Ok(true)
+            ) {
+                tracing::warn!(
+                    job = id.0,
+                    "could not record that a torrent's files are its own; \
+                     they are kept if it is deleted before it finishes"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -2389,16 +2399,31 @@ fn payload_exists(content_path: &Path, files: &[PathBuf]) -> bool {
     }
 }
 
-/// Whether the files of an unfinished torrent are its own. They are not if they
-/// were there before it: the engine refuses to write over them, but the row
-/// stays. Verified data proves nothing, because the disk check also counts data
-/// that was already there.
+/// Tells a payload root from another volume mounted over it, or from the folder
+/// left in its place when its volume is not mounted. The device number does not
+/// serve, because it can change when the computer restarts.
+fn root_inode(payload_root: &Path) -> Option<u64> {
+    let found = std::fs::metadata(payload_root).ok()?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&found);
+    #[cfg(not(unix))]
+    let inode = {
+        let _ = found;
+        0
+    };
+    Some(inode)
+}
+
+/// Whether the files of an unfinished torrent are its own: the engine created
+/// them all, and their folder is still the same. The engine refuses to write
+/// over files that were there before, but the row stays. Verified data proves
+/// nothing, because the disk check also counts data that was already there.
 fn owns_unfinished_payload(job: &nzbd_types::Job) -> bool {
     payload_layout(job) == PayloadLayout::PrivateRoot
-        || job
-            .torrent
-            .as_ref()
-            .is_some_and(|torrent| torrent.payload_was_new == Some(true))
+        || job.torrent.as_ref().is_some_and(|torrent| {
+            torrent.payload_root_inode.is_some()
+                && torrent.payload_root_inode == root_inode(&torrent.payload_root)
+        })
 }
 
 /// Whether another torrent uses any of these files. Names are compared
@@ -2409,28 +2434,59 @@ fn payload_is_shared(
     files: &[PathBuf],
     associations: &HashMap<JobId, Association>,
 ) -> bool {
-    let name = |path: &PathBuf| path.to_string_lossy().to_lowercase();
-    let Ok(content_path) = std::fs::canonicalize(content_path) else {
-        return false;
-    };
-    let mut names = None;
+    use std::collections::HashSet;
+    // A multi-file payload is a folder with the files below it, and a single
+    // file is its own content path.
+    fn paths<'a>(content: &'a Path, files: &'a [PathBuf]) -> impl Iterator<Item = PathBuf> + 'a {
+        let folder = content.is_dir();
+        files.iter().map(move |file| match folder {
+            true => content.join(file),
+            false => content.to_path_buf(),
+        })
+    }
+    let lower = |name: &std::ffi::OsStr| name.to_string_lossy().to_lowercase();
+    let names = files
+        .iter()
+        .filter_map(|file| file.file_name().map(lower))
+        .collect::<HashSet<_>>();
+    let mut ours = None;
     associations.iter().any(|(other, association)| {
-        *other != job
-            && std::fs::canonicalize(&association.content_path)
-                .is_ok_and(|theirs| theirs == content_path)
-            && {
-                let names = names.get_or_insert_with(|| {
-                    files
-                        .iter()
-                        .map(name)
-                        .collect::<std::collections::HashSet<_>>()
-                });
-                association
-                    .files
-                    .iter()
-                    .any(|file| names.contains(&name(file)))
-            }
+        // Only look at the disk for a torrent with a file of the same name:
+        // this holds the locks, and its volume may not answer.
+        let mut theirs = association.files.iter().filter_map(|file| file.file_name());
+        if *other == job || !theirs.any(|name| names.contains(&lower(name))) {
+            return false;
+        }
+        let resolved = |content: &Path, files: &[PathBuf]| {
+            let content = std::fs::canonicalize(content).ok()?;
+            let paths = paths(&content, files).map(|path| lower(path.as_os_str()));
+            Some(paths.collect::<HashSet<_>>())
+        };
+        let ours = ours.get_or_insert_with(|| resolved(content_path, files));
+        match (
+            ours,
+            resolved(&association.content_path, &association.files),
+        ) {
+            (Some(ours), Some(theirs)) => !ours.is_disjoint(&theirs),
+            _ => false,
+        }
     })
+}
+
+/// Keep a torrent whose removal failed from running. The queue no longer
+/// controls a torrent that is being removed, so nothing else would stop it.
+async fn quiet_failed_removal(registry: &TorrentRegistry, association: &mut Association) {
+    // The attempt may have given it a new engine id.
+    let hash = &association.identity.info_hash_v1;
+    if let Some(identity) = registry.identity_at(hash, &association.content_path) {
+        if identity != association.identity {
+            association.reattach(identity);
+        }
+    }
+    association.start_after_check = false;
+    if registry.pause(&association.identity).await.is_ok() {
+        association.applied_pause = Some(true);
+    }
 }
 
 async fn apply_remove(
@@ -2449,19 +2505,26 @@ async fn apply_remove(
     let removed = |outcome| BackendFact::Removed { job, outcome };
     let mut registry = registry.lock().await;
     let mut associations = associations.lock().await;
-    if let Some(association) = associations.get_mut(&job) {
-        if !registry.is_controllable(&association.identity) {
-            // A deletion that failed may have given the torrent a new engine
-            // id. Otherwise the engine lost it.
-            let current = registry
-                .identity_by_hash(&association.identity.info_hash_v1)
-                .filter(|identity| registry.is_controllable(identity));
-            match current {
-                Some(identity) => association.reattach(identity),
-                None if delete_data => {
-                    associations.remove(&job);
-                }
-                None => {}
+    // Find the torrent again before anything is done to it. Its engine id may
+    // have changed, and the same torrent may since have been added for another
+    // job, in the same folder or in another one.
+    let claimed_elsewhere = |hash: &str, associations: &HashMap<JobId, Association>| {
+        associations
+            .iter()
+            .any(|(other, association)| *other != job && association.identity.info_hash_v1 == hash)
+    };
+    if let Some(association) = associations.get(&job) {
+        let hash = association.identity.info_hash_v1.clone();
+        let current = registry
+            .identity_at(&hash, &association.content_path)
+            .filter(|_| !claimed_elsewhere(&hash, &associations));
+        match current {
+            Some(identity) if identity == association.identity => {}
+            Some(identity) => associations.get_mut(&job).unwrap().reattach(identity),
+            // Already gone, which the registry confirms below.
+            None if !delete_data && registry.identity_by_hash(&hash).is_none() => {}
+            None => {
+                associations.remove(&job);
             }
         }
     }
@@ -2469,6 +2532,16 @@ async fn apply_remove(
     let Ok(Some(row)) = stored.engine.export_job(job).await else {
         return retry;
     };
+    let retiring = nzbd_engine::torrent_acquisitions::seed_retirement(&row).is_some();
+    if !retiring
+        && row
+            .torrent
+            .as_ref()
+            .is_some_and(|torrent| torrent.removal_outcome.is_some())
+    {
+        // An earlier request already removed it.
+        return retry;
+    }
     let mut detached = None;
     let (content_path, files) = match &association {
         Some(association) => (association.content_path.clone(), association.files.clone()),
@@ -2476,7 +2549,7 @@ async fn apply_remove(
         // failed deletion leaves the engine without it.
         None => {
             // A retiring seed is attached again by its own recovery.
-            if nzbd_engine::torrent_acquisitions::seed_retirement(&row).is_some() {
+            if retiring {
                 return retry;
             }
             let Some(record) = &row.torrent else {
@@ -2486,9 +2559,7 @@ async fn apply_remove(
             let unclaimed = registry
                 .identity_by_hash(hash)
                 .is_some_and(|identity| registry.is_controllable(&identity))
-                && !associations
-                    .values()
-                    .any(|other| &other.identity.info_hash_v1 == hash);
+                && !claimed_elsewhere(hash, &associations);
             if unclaimed {
                 return retry;
             }
@@ -2522,13 +2593,8 @@ async fn apply_remove(
                 .is_some_and(|saved| payload_exists(saved, &files)));
     if delete_data {
         if let Err(refusal) = saved.authorize(&content_path, &files) {
-            // The queue no longer controls a torrent that is being removed, so
-            // nothing else would stop it.
             if let Some(association) = associations.get_mut(&job) {
-                association.start_after_check = false;
-                if registry.pause(&association.identity).await.is_ok() {
-                    association.applied_pause = Some(true);
-                }
+                quiet_failed_removal(&registry, association).await;
             }
             return removed(match refusal {
                 RemovalRefusal::UnsafeRoot => RemovalOutcome::RefusedUnsafeRoot,
@@ -2543,7 +2609,12 @@ async fn apply_remove(
                 true
             }
             Err(error) => {
-                tracing::warn!(job = job.0, %error, "could not remove a torrent");
+                // The engine's text can carry a path; do not log it.
+                let cause = nzbd_engine::stderr_hold_cause(&error.to_string());
+                tracing::warn!(job = job.0, ?cause, "could not remove a torrent");
+                if let Some(association) = associations.get_mut(&job) {
+                    quiet_failed_removal(&registry, association).await;
+                }
                 if !delete_data {
                     return retry;
                 }
@@ -3737,13 +3808,22 @@ mod tests {
         let folder = tmp.path().join("payload/Unfinished.Release");
         let (service, engine) = service(&tmp).await;
         let id = admit_unfinished(&service, &folder).await;
-        let theirs = Association {
-            content_path: folder.clone(),
-            files: vec![PathBuf::from("INFO.NFO")],
-            ..service.associations.lock().await[&id].clone()
+        let shared = async |content_path: PathBuf, file: &str| {
+            let mut associations = service.associations.lock().await;
+            let theirs = Association {
+                content_path,
+                files: vec![PathBuf::from(file)],
+                ..associations[&id].clone()
+            };
+            associations.insert(JobId(99), theirs);
+            let ours = &associations[&id];
+            payload_is_shared(id, &ours.content_path, &ours.files, &associations)
         };
-        let other = JobId(99);
-        service.associations.lock().await.insert(other, theirs);
+        // Another file, another folder, and a single file in our folder.
+        assert!(!shared(folder.clone(), "other.nfo").await);
+        assert!(!shared(folder.join("Subs"), "info.nfo").await);
+        assert!(shared(folder.join("info.nfo"), "info.nfo").await);
+        assert!(shared(folder.clone(), "INFO.NFO").await);
         assert_eq!(
             remove(&service, id, true).await,
             removed(id, RemovalOutcome::DataKept)
@@ -3763,13 +3843,192 @@ mod tests {
         assert!(owns_unfinished_payload(&job));
         // A row from an earlier version, even with verified data.
         let torrent = job.torrent.as_mut().unwrap();
-        torrent.payload_was_new = None;
+        torrent.payload_root_inode = None;
         torrent.downloaded_bytes = 1;
         assert!(!owns_unfinished_payload(&job));
         // A managed seed's folder belongs to it alone.
         let private = nzbd_engine::torrent_acquisitions::OWNED_SEED_PARAM;
         job.params.push((private.into(), "1".into()));
         assert!(owns_unfinished_payload(&job));
+        service.shutdown().await;
+        engine.shutdown().await;
+    }
+
+    /// The engine can have the same torrent for another job, after this one's
+    /// was lost. Its engine id may even be this one's old id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_removal_leaves_the_same_torrent_of_another_job_alone() {
+        for (same_id, claimed, delete_data) in [
+            (true, true, true),
+            (false, true, true),
+            (true, true, false),
+            (false, true, false),
+            (true, false, true),
+            (false, false, false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let folder = tmp.path().join("payload/Unfinished.Release");
+            let (service, engine) = service(&tmp).await;
+            let id = admit_unfinished(&service, &folder).await;
+            let mut ours = service.associations.lock().await[&id].clone();
+            let their_folder = tmp.path().join("payload/.runner-seed-99");
+            let theirs = {
+                let mut registry = service.registry.lock().await;
+                registry.delete(&ours.identity, false).await.unwrap();
+                let config = TorrentAddConfig {
+                    paused: true,
+                    output_root: Some(their_folder.clone()),
+                    layout: PayloadLayout::PrivateRoot,
+                    ..Default::default()
+                };
+                let metainfo = multi_file_metainfo("Unfinished.Release", &UNFINISHED);
+                registry.add_committed(metainfo, config).await.unwrap()
+            };
+            ours.identity.id = theirs.id + usize::from(!same_id);
+            {
+                let mut associations = service.associations.lock().await;
+                if claimed {
+                    let other = Association {
+                        identity: theirs.clone(),
+                        content_path: their_folder.clone(),
+                        ..ours.clone()
+                    };
+                    associations.insert(JobId(99), other);
+                }
+                associations.insert(id, ours);
+            }
+
+            let expected = match (claimed, delete_data) {
+                (true, true) => removed(id, RemovalOutcome::DataDeleted),
+                (true, false) => removed(id, RemovalOutcome::DataKept),
+                // Another job is about to claim it, so this one waits.
+                (false, _) => BackendFact::Stopped {
+                    job: id,
+                    reason: StopReason::Transient,
+                },
+            };
+            assert_eq!(remove(&service, id, delete_data).await, expected);
+            assert_eq!(folder.exists(), !(claimed && delete_data));
+            assert!(their_folder.join("info.nfo").is_file());
+            assert!(their_folder.join("Subs/en.srt").is_file());
+            assert_eq!(service.registry.lock().await.identities(), [theirs]);
+            service.shutdown().await;
+            engine.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn files_that_appear_after_a_failed_add_are_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("payload/Unfinished.Release");
+        let (mut service, engine) = service(&tmp).await;
+        service.before_managed_add = Some(Arc::new(|| Err(AdmissionError::MissingPending)));
+        service
+            .admit_raw(
+                multi_file_metainfo("Unfinished.Release", &UNFINISHED),
+                AddOpts::default(),
+            )
+            .await
+            .unwrap_err();
+        let id = engine.snapshot().jobs[0].id;
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("info.nfo"), b"theirs").unwrap();
+        assert_eq!(
+            remove(&service, id, true).await,
+            removed(id, RemovalOutcome::DataKept)
+        );
+        assert_eq!(std::fs::read(folder.join("info.nfo")).unwrap(), b"theirs");
+        service.shutdown().await;
+        engine.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn files_on_a_volume_mounted_after_the_torrent_was_added_are_kept() {
+        for detached in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("payload");
+            let folder = root.join("Unfinished.Release");
+            let (service, engine) = service(&tmp).await;
+            let id = admit_unfinished(&service, &folder).await;
+            if detached {
+                detach(&service, id).await;
+            }
+            // A mount hides the folder the torrent was written to.
+            std::fs::rename(&root, tmp.path().join("hidden")).unwrap();
+            std::fs::create_dir_all(folder.join("Subs")).unwrap();
+            std::fs::write(folder.join("info.nfo"), b"theirs").unwrap();
+            std::fs::write(folder.join("Subs/en.srt"), b"theirs").unwrap();
+            assert_eq!(
+                remove(&service, id, true).await,
+                removed(id, RemovalOutcome::DataKept)
+            );
+            assert_eq!(std::fs::read(folder.join("info.nfo")).unwrap(), b"theirs");
+            assert_eq!(
+                std::fs::read(folder.join("Subs/en.srt")).unwrap(),
+                b"theirs"
+            );
+            service.shutdown().await;
+            engine.shutdown().await;
+        }
+    }
+
+    /// Nothing else would stop it: the queue only starts and pauses torrents
+    /// that are not being removed.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_torrent_whose_deletion_failed_stays_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("payload/single.bin");
+        let (service, engine) = service(&tmp).await;
+        let accepted = service
+            .admit_raw(metainfo(b"single.bin"), AddOpts::default())
+            .await
+            .unwrap();
+        let id = accepted.id;
+        let identity = service.associations.lock().await[&id].identity.clone();
+        {
+            let registry = service.registry.lock().await;
+            registry.wait_until_initialized(&identity).await.unwrap();
+            registry.resume(&identity).await.unwrap();
+        }
+        service
+            .associations
+            .lock()
+            .await
+            .get_mut(&id)
+            .unwrap()
+            .start_after_check = true;
+        let allow_deletion = |allowed: bool| {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if allowed { 0o755 } else { 0o555 };
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(file.parent().unwrap(), mode).unwrap();
+        };
+        allow_deletion(false);
+        if std::fs::write(file.with_file_name("probe"), b"").is_ok() {
+            // Permissions do not stop root, so nothing would fail.
+            allow_deletion(true);
+            service.shutdown().await;
+            engine.shutdown().await;
+            return;
+        }
+        assert_eq!(
+            remove(&service, id, true).await,
+            removed(id, RemovalOutcome::DataDeletionIncomplete)
+        );
+        assert!(!service.associations.lock().await[&id].start_after_check);
+        assert_eq!(
+            service.registry.lock().await.is_paused(&identity),
+            Some(true)
+        );
+        assert!(file.is_file());
+        allow_deletion(true);
+        assert_eq!(
+            remove(&service, id, true).await,
+            removed(id, RemovalOutcome::DataDeleted)
+        );
+        assert!(!file.exists());
         service.shutdown().await;
         engine.shutdown().await;
     }
@@ -3790,6 +4049,13 @@ mod tests {
             association.start_after_check
         };
         start_held(Some(true)).await;
+        let identity = service.associations.lock().await[&id].identity.clone();
+        {
+            let registry = service.registry.lock().await;
+            registry.wait_until_initialized(&identity).await.unwrap();
+            registry.resume(&identity).await.unwrap();
+            assert_eq!(registry.is_paused(&identity), Some(false));
+        }
         let target = tmp.path().join("payload/Another.Release");
         std::fs::rename(&folder, &target).unwrap();
         std::os::unix::fs::symlink(&target, &folder).unwrap();
@@ -3798,6 +4064,10 @@ mod tests {
             removed(id, RemovalOutcome::RefusedUnsafeRoot)
         );
         assert!(!start_held(None).await);
+        assert_eq!(
+            service.registry.lock().await.is_paused(&identity),
+            Some(true)
+        );
         service.shutdown().await;
         engine.shutdown().await;
     }

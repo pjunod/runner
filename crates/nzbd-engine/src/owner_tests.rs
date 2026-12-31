@@ -1917,7 +1917,7 @@ fn control_torrent_job() -> Job {
         removal_intent: None,
         removal_outcome: None,
         removal_confirmed_at_unix: None,
-        payload_was_new: None,
+        payload_root_inode: None,
         stop_reason: None,
         files: Vec::new(),
         total_bytes: 1,
@@ -2406,6 +2406,29 @@ async fn a_full_disk_is_recorded_under_the_configured_name_of_a_linked_folder() 
         owner.enospc_failures.keys().collect::<Vec<_>>(),
         [&SpaceOp::Directory(link)]
     );
+}
+
+/// Two requests can both reach the backend. The second finds nothing left.
+#[tokio::test]
+async fn a_repeated_removal_does_not_undo_a_recorded_deletion() {
+    use RemovalOutcome::{DataDeleted, DataKept};
+    for outcomes in [[DataDeleted, DataKept], [DataKept, DataDeleted]] {
+        let (_tmp, mut owner, adapter, mut messages) = control_test_owner();
+        pump(&mut owner, &mut messages).await;
+        owner.state.jobs.push(control_torrent_job());
+        for outcome in outcomes {
+            let job = JobId(1);
+            let fact = BackendFact::Removed { job, outcome };
+            adapter.structural(fact).await.unwrap();
+        }
+        owner.fold_backend_structural();
+        let torrent = owner.state.jobs[0].torrent.as_ref().unwrap();
+        assert_eq!(
+            torrent.removal_outcome,
+            Some(TorrentPayloadDisposition::Deleted)
+        );
+        assert!(torrent.removal_confirmed_at_unix.is_some());
+    }
 }
 
 #[tokio::test]
