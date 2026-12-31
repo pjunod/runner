@@ -10088,7 +10088,8 @@ impl Owner {
             let Some(torrent) = job.torrent.as_mut() else {
                 continue;
             };
-            if torrent.control_intent == TorrentControlIntent::Running
+            if torrent.removal_intent.is_none()
+                && torrent.control_intent == TorrentControlIntent::Running
                 && torrent.phase == TorrentPhase::PausedDownload
                 && torrent.last_error.as_deref() == Some("storage full")
             {
@@ -10583,7 +10584,8 @@ impl Owner {
                         RemovalOutcome::DataDeleted => Some(TorrentPayloadDisposition::Deleted),
                         RemovalOutcome::DataKept => Some(TorrentPayloadDisposition::Retained),
                         RemovalOutcome::RefusedUnsafeRoot
-                        | RemovalOutcome::RefusedInventoryMismatch => None,
+                        | RemovalOutcome::RefusedInventoryMismatch
+                        | RemovalOutcome::DataDeletionIncomplete => None,
                     };
                     if let Some(disposition) = disposition {
                         let before = self.state.job(*job).cloned();

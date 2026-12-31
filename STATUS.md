@@ -1,5 +1,41 @@
 # nzbd — Project Status
 
+## A torrent can always be removed — 2026-12-30 (no version bump)
+
+Deleting an unfinished torrent with its data was always refused, because Runner
+saves the payload path only when a torrent finishes. The refused removal stayed
+saved, and a restart leaves out torrents that are being removed. After that,
+every delete was ignored, with or without data, and the row could not be
+removed. A removal cut short by a restart got stuck the same way.
+
+An unfinished torrent is now deleted from the folder and file list recorded
+when it was added. The checks for a finished torrent apply: the folder must be
+in a configured torrent folder, and the files must match the record exactly. If
+the unfinished torrent's folder or file is itself a link, deletion is refused.
+
+A torrent the engine does not have can now be removed too, so rows already
+stuck go away when deleted again. Without data, only the row is removed. With
+data, the files are found from the saved record and `.torrent`, checked in the
+same way, and deleted without the engine.
+
+Files that are not the torrent's own are kept. If a torrent is added over files
+that exist, the engine refuses it but its row stays, so admission now records
+whether any of its files were already there. Until such a torrent finishes, it
+never deletes them. An unfinished torrent from an earlier version has no such
+record, so deleting it with data removes the row and keeps its files, which must
+then be deleted by hand. No torrent deletes files that another loaded torrent
+uses. The history record says whether data was deleted or kept, and the web UI
+no longer says it was deleted before that is known.
+
+Runner also reported data as deleted when it was not, because the engine only
+logs a file it cannot delete. Runner now looks for the files afterwards. If any
+is left, the row stays with an error and can be deleted again. If none was there
+to begin with, for example because their volume is not mounted, the row is
+removed and recorded as "data kept".
+
+Files a version before the named folders left loose in the shared folder are
+not found, so they stay when such a row is deleted.
+
 ## Torrents recover from an engine error — 2026-12-30 (no version bump)
 
 A torrent whose engine state became an error, for example on a full disk, was

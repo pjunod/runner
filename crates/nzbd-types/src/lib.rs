@@ -177,6 +177,10 @@ pub struct TorrentRecord {
     /// Stable terminal-history key captured with `removal_outcome`.
     #[serde(default)]
     pub removal_confirmed_at_unix: Option<i64>,
+    /// Whether none of the payload files were there at admission, so any
+    /// found later are this torrent's. Absent in rows from earlier versions.
+    #[serde(default)]
+    pub payload_was_new: Option<bool>,
     pub files: Vec<TorrentFileRecord>,
     pub total_bytes: u64,
     pub selected_bytes: u64,
