@@ -9676,10 +9676,8 @@ impl Owner {
     fn update_disk_guard(&mut self) {
         let reading = self.disk_guard.load_full();
         let free = reading.available_bytes;
-        // Hysteresis: a mount that lied once has to prove itself with room
-        // to spare before intake resumes, so a volume hovering at the
-        // floor cannot flap the whole fleet. With no floor configured the
-        // latch is the operator's to clear.
+        // A hold opens only on a complete reading at or above the floor. The
+        // latch opens on evidence from the write that failed, or an operator.
         let was = self.disk_low;
         let was_latched = self.enospc_latched;
         (self.enospc_latched, self.disk_low) = disk_guard_decision(
@@ -9706,7 +9704,6 @@ impl Owner {
                     "configured write volume low on space — downloads held"
                 );
             } else {
-                self.release_torrents_after_storage_recovery();
                 tracing::info!(
                     free = free.unwrap_or_default(),
                     limiting_path = ?reading.limiting_path,
@@ -9714,6 +9711,11 @@ impl Owner {
                 );
             }
             self.publish_guard_change(was, self.disk_low);
+        }
+        // Not only when the guard opens: an operator's override opens it
+        // before this runs, and a pause can be confirmed after it opened.
+        if !self.disk_low {
+            self.release_torrents_after_storage_recovery();
         }
     }
 
@@ -10088,11 +10090,24 @@ impl Owner {
             let Some(torrent) = job.torrent.as_mut() else {
                 continue;
             };
-            if torrent.control_intent == TorrentControlIntent::Running
-                && torrent.phase == TorrentPhase::PausedDownload
-                && torrent.last_error.as_deref() == Some("storage full")
+            // The stop reason decides, because a torrent that finishes as it is
+            // paused loses the error text. One that is also held waits for
+            // that hold to end.
+            let waits_for_storage = torrent.stop_reason
+                == Some(nzbd_types::TorrentStopReason::StorageFull)
+                && matches!(
+                    torrent.phase,
+                    TorrentPhase::PausedDownload | TorrentPhase::PausedSeed
+                );
+            if job.status == JobStatus::Paused
+                && torrent.control_intent == TorrentControlIntent::Running
+                && waits_for_storage
             {
-                torrent.phase = TorrentPhase::Queued;
+                // A finished torrent keeps its phase until the engine starts
+                // it, as when a user resumes it.
+                if torrent.ready_at_unix.is_none() {
+                    torrent.phase = TorrentPhase::Queued;
+                }
                 torrent.last_error = None;
                 torrent.stop_reason = None;
                 job.status = JobStatus::Queued;
@@ -10676,16 +10691,44 @@ impl Owner {
                     }
                 }
                 if outcome.storage_hold {
-                    let whence = self
-                        .torrent_payload_roots
-                        .first()
+                    let payload_root = job
+                        .torrent
+                        .as_ref()
+                        .map(|torrent| torrent.payload_root.clone())
+                        .unwrap_or_default();
+                    let dir = self.torrent_write_root(payload_root);
+                    let whence = dir
+                        .as_ref()
                         .map(|root| format!("torrent payload write under {}", root.display()))
                         .unwrap_or_else(|| "torrent payload write".to_owned());
-                    let dir = self.torrent_payload_roots.first().cloned();
                     self.observe_out_of_space_in(&whence, dir);
                 }
             }
         }
+    }
+
+    /// The configured folder that holds a torrent's payload, under its
+    /// configured name, which is how the disk guard knows its volume. The
+    /// recorded folder has its links resolved. A torrent without a recorded
+    /// folder uses the default one, which comes first.
+    fn torrent_write_root(&self, payload_root: PathBuf) -> Option<PathBuf> {
+        if payload_root.as_os_str().is_empty() {
+            return self.torrent_payload_roots.first().cloned();
+        }
+        self.torrent_payload_roots
+            .iter()
+            .filter_map(|root| {
+                [Some(root.clone()), root.canonicalize().ok()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|form| payload_root.starts_with(form))
+                    .map(|form| form.components().count())
+                    .max()
+                    .map(|depth| (depth, root))
+            })
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, root)| root.clone())
+            .or(Some(payload_root))
     }
 
     /// Complete the ordered torrent terminal transition:
