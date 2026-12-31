@@ -1631,9 +1631,47 @@ impl TorrentRegistry {
             self.add_again(identity).await?;
             handle = self.by_hash[&identity.info_hash_v1].handle.clone();
         }
-        self.session.delete(&handle, delete_files).await?;
+        let lone_file = if delete_files {
+            self.lone_file_in_shared_root(identity)?
+        } else {
+            None
+        };
+        // The engine also removes the folder it wrote to once that is empty.
+        // Here that is the root other torrents share, perhaps behind a link,
+        // so only the file is deleted, and the engine just forgets it.
+        if let Some(file) = &lone_file {
+            match std::fs::remove_file(file) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(engine_error(error));
+                }
+                _ => {}
+            }
+        }
+        self.session
+            .delete(&handle, delete_files && lone_file.is_none())
+            .await?;
         self.forget(&identity.info_hash_v1);
         Ok(())
+    }
+
+    /// The payload of a single-file torrent that has no folder of its own.
+    fn lone_file_in_shared_root(
+        &self,
+        identity: &EngineIdentity,
+    ) -> Result<Option<PathBuf>, TorrentError> {
+        let torrent = &self.by_hash[&identity.info_hash_v1];
+        let descriptor = inspect_metainfo(
+            &torrent.metainfo()?,
+            self.session.proxy_enabled,
+            self.session.dht_enabled,
+        )?;
+        let layout = torrent.config.layout;
+        if descriptor.multi_file || layout != PayloadLayout::SharedRoot {
+            return Ok(None);
+        }
+        let root = torrent.config.output_root.as_deref();
+        let root = root.unwrap_or(&self.session.output_root);
+        Ok(Some(descriptor.content_path(root, layout)))
     }
 
     pub fn is_paused(&self, identity: &EngineIdentity) -> Option<bool> {
@@ -3413,6 +3451,48 @@ mod restart_tests {
         assert_eq!(phase(&registry, &identity), TorrentPhase::Live);
         registry.delete(&identity, true).await.unwrap();
         assert!(!payload.exists());
+        session.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deleting_the_last_single_file_keeps_the_shared_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session =
+            TorrentSession::start(tmp.path().join("default"), TorrentSessionConfig::default())
+                .await
+                .unwrap();
+        let category = tmp.path().join("category");
+        std::fs::create_dir(&category).unwrap();
+        let mut registry = TorrentRegistry::new(session.clone());
+        let identity = registry
+            .add_committed(
+                metainfo("a.bin"),
+                TorrentAddConfig {
+                    paused: true,
+                    output_root: Some(category.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        registry.wait_until_initialized(&identity).await.unwrap();
+        let payload = category.join("a.bin");
+        assert!(payload.is_file());
+        let made = std::fs::metadata(&category).unwrap().created().ok();
+
+        // A failed deletion leaves the torrent to try again.
+        std::fs::remove_file(&payload).unwrap();
+        std::fs::create_dir(&payload).unwrap();
+        registry.delete(&identity, true).await.unwrap_err();
+        assert!(registry.has_session_identity(&identity));
+        std::fs::remove_dir(&payload).unwrap();
+        std::fs::write(&payload, b"x").unwrap();
+
+        registry.delete(&identity, true).await.unwrap();
+        assert!(!payload.exists());
+        assert!(!registry.is_controllable(&identity));
+        // The same folder, not a new one with other permissions.
+        assert_eq!(std::fs::metadata(&category).unwrap().created().ok(), made);
         session.stop().await;
     }
 
