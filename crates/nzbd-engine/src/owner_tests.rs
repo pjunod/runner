@@ -2420,8 +2420,8 @@ async fn a_repeated_removal_does_not_undo_a_recorded_deletion() {
             let job = JobId(1);
             let fact = BackendFact::Removed { job, outcome };
             adapter.structural(fact).await.unwrap();
+            owner.fold_backend_structural();
         }
-        owner.fold_backend_structural();
         let torrent = owner.state.jobs[0].torrent.as_ref().unwrap();
         assert_eq!(
             torrent.removal_outcome,
