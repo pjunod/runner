@@ -36,6 +36,27 @@ removed and recorded as "data kept".
 Files a version before the named folders left loose in the shared folder are
 not found, so they stay when such a row is deleted.
 
+## Disk-full handling and upload totals of torrents — 2026-12-30 (no version bump)
+
+Four faults around a full disk and a pause, each with a test that fails without
+its fix:
+
+- A start that crossed a full-disk report left a finished torrent running while
+  the queue showed it as paused. The start is the newer fact, so the torrent
+  now shows as seeding. One the user paused stays paused.
+- Every full disk was recorded against the first torrent folder, so Runner
+  could test a volume with room and lift the hold too early. It is now recorded
+  against the folder the torrent writes to. The disk guard's own pauses were
+  also counted as failed writes, which latched the guard again; they no longer
+  are.
+- Resuming the queue cleared the out-of-space hold but left the torrents it had
+  paused. They are now released whenever the disk guard is open, which also
+  covers a pause confirmed just after it opened, and a torrent that finished as
+  it was paused. A torrent on another hold waits for that hold.
+- The engine counts uploads from zero each time a torrent goes live, so uploads
+  after a pause were missing from the total and from the seed ratio until they
+  passed the old count. Each run is now added to the total.
+
 ## Torrents recover from an engine error — 2026-12-30 (no version bump)
 
 A torrent whose engine state became an error, for example on a full disk, was

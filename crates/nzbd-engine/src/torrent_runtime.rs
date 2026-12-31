@@ -506,17 +506,19 @@ pub fn reconcile_fact_with_roots(
         }
         BackendFact::Stopped { reason, .. } => {
             let torrent = job.torrent.as_mut().unwrap();
+            // Only a failed write is evidence for the disk guard. Its own
+            // pause is not, or every pause would latch it again.
             let storage_hold = reason == StopReason::StorageFull;
             match reason {
-                StopReason::Paused | StopReason::StorageFull => {
+                StopReason::Paused | StopReason::StorageFull | StopReason::StorageHold => {
+                    let for_storage = reason != StopReason::Paused;
                     torrent.phase = if torrent.ready_at_unix.is_some() {
                         TorrentPhase::PausedSeed
                     } else {
                         TorrentPhase::PausedDownload
                     };
-                    torrent.last_error =
-                        (reason == StopReason::StorageFull).then(|| STORAGE_FULL_ERROR.to_owned());
-                    if storage_hold {
+                    torrent.last_error = for_storage.then(|| STORAGE_FULL_ERROR.to_owned());
+                    if for_storage {
                         torrent.stop_reason = Some(nzbd_types::TorrentStopReason::StorageFull);
                     }
                     // A held torrent stays held; a running one stops.
@@ -562,7 +564,13 @@ pub fn reconcile_fact_with_roots(
         BackendFact::Resumed { .. } => {
             let torrent = job.torrent.as_mut().unwrap();
             torrent.last_error = None;
-            if !job.status.is_stopped() {
+            // Storage stopped this torrent, and the engine then took a start
+            // sent before that was known here. The start is the newer fact.
+            // The scheduler pauses it again if it may not run.
+            let started_since = job.status == JobStatus::Paused
+                && torrent.control_intent == nzbd_types::TorrentControlIntent::Running
+                && torrent.stop_reason == Some(nzbd_types::TorrentStopReason::StorageFull);
+            if !job.status.is_stopped() || started_since {
                 torrent.stop_reason = None;
                 // A newly started backend needs a fresh discovery window;
                 // the previous run's idle clock cannot immediately yield it.

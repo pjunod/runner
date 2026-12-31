@@ -130,6 +130,9 @@ pub enum StopReason {
     /// The write path hit ENOSPC or EDQUOT. This is a live hold, not a
     /// terminal engine failure.
     StorageFull,
+    /// The disk guard's own pause took effect. The torrent waits for space
+    /// like the others, but none of its writes failed.
+    StorageHold,
     SchedulerYield,
     /// Previously admitted payload is absent or no longer matches metadata.
     /// The job remains recoverable through restore/recheck.
