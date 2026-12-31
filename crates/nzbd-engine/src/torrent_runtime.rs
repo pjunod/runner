@@ -589,11 +589,15 @@ pub fn reconcile_fact_with_roots(
         }
         BackendFact::Removed { outcome, .. } => {
             let torrent = job.torrent.as_mut().unwrap();
-            if matches!(
-                outcome,
-                RemovalOutcome::RefusedUnsafeRoot | RemovalOutcome::RefusedInventoryMismatch
-            ) {
-                torrent.last_error = Some("torrent removal refused unsafe payload".to_owned());
+            match outcome {
+                RemovalOutcome::RefusedUnsafeRoot | RemovalOutcome::RefusedInventoryMismatch => {
+                    torrent.last_error = Some("torrent removal refused unsafe payload".to_owned());
+                }
+                RemovalOutcome::DataDeletionIncomplete => {
+                    torrent.last_error =
+                        Some("some torrent files could not be deleted; delete again".to_owned());
+                }
+                RemovalOutcome::DataDeleted | RemovalOutcome::DataKept => {}
             }
             ReconcileOutcome {
                 durable_changed: fact_state_changed(&before, job),
@@ -804,6 +808,7 @@ mod tests {
                 removal_intent: None,
                 removal_outcome: None,
                 removal_confirmed_at_unix: None,
+                created_payload: None,
                 stop_reason: None,
                 files: vec![
                     TorrentFileRecord {
@@ -1496,6 +1501,29 @@ mod tests {
             root.path(),
         );
         assert_eq!(storage_full.torrent.as_ref().unwrap().last_error, None);
+    }
+
+    #[test]
+    fn an_incomplete_deletion_is_shown_and_keeps_the_removal_open() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let mut job = job(10, hash, JobStatus::Paused);
+        let intent = Some(nzbd_types::TorrentRemovalIntent { delete_data: true });
+        job.torrent.as_mut().unwrap().removal_intent = intent;
+        let outcome = reconcile_fact_with_roots(
+            &mut job,
+            BackendFact::Removed {
+                job: JobId(10),
+                outcome: RemovalOutcome::DataDeletionIncomplete,
+            },
+            None,
+            1,
+            &[],
+        );
+        assert!(outcome.durable_changed);
+        let torrent = job.torrent.unwrap();
+        assert!(torrent.last_error.unwrap().contains("could not be deleted"));
+        assert_eq!(torrent.removal_intent, intent);
+        assert_eq!(torrent.removal_outcome, None);
     }
 
     #[test]

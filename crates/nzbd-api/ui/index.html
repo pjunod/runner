@@ -5264,7 +5264,7 @@ document.addEventListener("click", (ev) => {
       key: pending.key(id, "delete"), kind: "delete", jobId: id,
       label: "Deleting torrent payload for “" + name + "”",
     }).then(r => {
-      if (r) toast({ text: "Deleted “" + name + "” and its validated torrent payload" });
+      if (r) toast({ text: "Removing “" + name + "” and the data it owns" });
     });
     return;
   }

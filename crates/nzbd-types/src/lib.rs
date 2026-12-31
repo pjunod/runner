@@ -149,6 +149,18 @@ pub struct TorrentFileRecord {
     pub downloaded_bytes: u64,
 }
 
+/// Tells a file or folder from another one that has since taken its path, for
+/// example on another disk. An inode alone does not: a restored copy on a new
+/// disk can have the same one. Nor is the device number of use, because it can
+/// change when the computer restarts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathIdentity {
+    /// Absent where the system has none.
+    pub inode: Option<u64>,
+    /// Absent where the file system does not keep it.
+    pub created_unix_ns: Option<u64>,
+}
+
 /// Queue-owned BitTorrent control state. Engine resume data (piece maps,
 /// peers, tracker timers) remains an accelerator below this record and may
 /// never admit a job on its own.
@@ -177,6 +189,12 @@ pub struct TorrentRecord {
     /// Stable terminal-history key captured with `removal_outcome`.
     #[serde(default)]
     pub removal_confirmed_at_unix: Option<i64>,
+    /// The torrent's own folder, or its single file, set once the engine has
+    /// created every payload file itself. Until then, and in rows from earlier
+    /// versions, files found there may be someone else's. So are those found
+    /// after another disk is mounted there.
+    #[serde(default)]
+    pub created_payload: Option<PathIdentity>,
     pub files: Vec<TorrentFileRecord>,
     pub total_bytes: u64,
     pub selected_bytes: u64,

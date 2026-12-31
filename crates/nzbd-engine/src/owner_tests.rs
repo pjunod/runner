@@ -1917,6 +1917,7 @@ fn control_torrent_job() -> Job {
         removal_intent: None,
         removal_outcome: None,
         removal_confirmed_at_unix: None,
+        created_payload: None,
         stop_reason: None,
         files: Vec::new(),
         total_bytes: 1,
@@ -2405,6 +2406,43 @@ async fn a_full_disk_is_recorded_under_the_configured_name_of_a_linked_folder() 
         owner.enospc_failures.keys().collect::<Vec<_>>(),
         [&SpaceOp::Directory(link)]
     );
+}
+
+/// Two requests can both reach the backend. The second finds nothing left.
+#[tokio::test]
+async fn a_repeated_removal_does_not_undo_a_recorded_deletion() {
+    use RemovalOutcome::{DataDeleted, DataKept};
+    for outcomes in [[DataDeleted, DataKept], [DataKept, DataDeleted]] {
+        let (_tmp, mut owner, adapter, mut messages) = control_test_owner();
+        pump(&mut owner, &mut messages).await;
+        owner.state.jobs.push(control_torrent_job());
+        for outcome in outcomes {
+            let job = JobId(1);
+            let fact = BackendFact::Removed { job, outcome };
+            adapter.structural(fact).await.unwrap();
+            owner.fold_backend_structural();
+        }
+        let torrent = owner.state.jobs[0].torrent.as_ref().unwrap();
+        assert_eq!(
+            torrent.removal_outcome,
+            Some(TorrentPayloadDisposition::Deleted)
+        );
+        assert!(torrent.removal_confirmed_at_unix.is_some());
+    }
+}
+
+#[tokio::test]
+async fn storage_recovery_keeps_the_error_of_a_torrent_being_removed() {
+    let (_tmp, mut owner, _adapter, mut messages) = control_test_owner();
+    pump(&mut owner, &mut messages).await;
+    let mut job = storage_paused_torrent();
+    let torrent = job.torrent.as_mut().unwrap();
+    torrent.removal_intent = Some(TorrentRemovalIntent { delete_data: true });
+    torrent.last_error = Some("some torrent files could not be deleted".into());
+    owner.state.jobs.push(job.clone());
+    owner.update_disk_guard();
+    assert_eq!(owner.state.jobs[0].status, JobStatus::Paused);
+    assert_eq!(owner.state.jobs[0].torrent, job.torrent);
 }
 
 #[tokio::test]

@@ -400,6 +400,12 @@ pub(crate) enum QueueCommand {
         job: JobId,
         reply: oneshot::Sender<bool>,
     },
+    /// See [`nzbd_types::TorrentRecord::created_payload`].
+    RecordPayloadCreated {
+        job: JobId,
+        payload: nzbd_types::PathIdentity,
+        reply: oneshot::Sender<bool>,
+    },
     SyncManagedSeedKeep {
         donor: JobId,
         reply: oneshot::Sender<bool>,
@@ -2673,6 +2679,7 @@ impl Owner {
             command @ (QueueCommand::NoteSeedKeepBlock { .. }
             | QueueCommand::RearmSeedKeepCleared { .. }
             | QueueCommand::SyncManagedSeedKeep { .. }
+            | QueueCommand::RecordPayloadCreated { .. }
             | QueueCommand::BeginManagedSeedRetirement { .. }
             | QueueCommand::CompleteManagedSeedRetirement { .. }
             | QueueCommand::ClaimNativeFailureCleanup { .. }
@@ -10106,7 +10113,9 @@ impl Owner {
                     torrent.phase,
                     TorrentPhase::PausedDownload | TorrentPhase::PausedSeed
                 );
+            // One that is being removed never starts, and its error is about that.
             if job.status == JobStatus::Paused
+                && torrent.removal_intent.is_none()
                 && torrent.control_intent == TorrentControlIntent::Running
                 && waits_for_storage
             {
@@ -10605,7 +10614,8 @@ impl Owner {
                         RemovalOutcome::DataDeleted => Some(TorrentPayloadDisposition::Deleted),
                         RemovalOutcome::DataKept => Some(TorrentPayloadDisposition::Retained),
                         RemovalOutcome::RefusedUnsafeRoot
-                        | RemovalOutcome::RefusedInventoryMismatch => None,
+                        | RemovalOutcome::RefusedInventoryMismatch
+                        | RemovalOutcome::DataDeletionIncomplete => None,
                     };
                     if let Some(disposition) = disposition {
                         let before = self.state.job(*job).cloned();
@@ -10617,8 +10627,12 @@ impl Owner {
                             .job_mut(*job)
                             .and_then(|record| record.torrent.as_mut())
                         {
-                            torrent.removal_outcome = Some(disposition);
-                            torrent.removal_confirmed_at_unix = Some(unix_now());
+                            // A repeated removal finds nothing left to
+                            // delete, which does not undo the deletion.
+                            if torrent.removal_outcome != Some(TorrentPayloadDisposition::Deleted) {
+                                torrent.removal_outcome = Some(disposition);
+                                torrent.removal_confirmed_at_unix = Some(unix_now());
+                            }
                             if let Some(row) = self.state.job_mut(*job) {
                                 if let Some(mut marker) =
                                     crate::torrent_acquisitions::seed_retirement(row)

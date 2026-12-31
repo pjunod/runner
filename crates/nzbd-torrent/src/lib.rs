@@ -1121,6 +1121,37 @@ impl MetainfoDescriptor {
             folder.join(&self.name)
         }
     }
+
+    /// Delete the payload of a torrent the engine does not have, then the
+    /// torrent's own folders that this leaves empty. The caller proves
+    /// first that the files are this torrent's. Every file is tried, and the
+    /// first failure is returned.
+    pub fn delete_payload(
+        &self,
+        payload_root: &Path,
+        layout: PayloadLayout,
+    ) -> std::io::Result<()> {
+        let folder = self.output_folder(payload_root, layout);
+        let mut result = Ok(());
+        let mut folders = std::collections::BTreeSet::new();
+        for (path, _) in &self.files {
+            match std::fs::remove_file(folder.join(path)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    result = result.and(Err(error));
+                }
+                _ => {}
+            }
+            folders.extend(path.ancestors().skip(1).map(Path::to_path_buf));
+        }
+        if !self.multi_file && layout == PayloadLayout::SharedRoot {
+            return result;
+        }
+        // Children sort after their parents. Only empty folders can go.
+        for path in folders.iter().rev() {
+            let _ = std::fs::remove_dir(folder.join(path));
+        }
+        result
+    }
 }
 
 pub type SelectedPayloadReader<'a> =
@@ -1466,6 +1497,26 @@ impl TorrentRegistry {
             id: torrent.handle.id(),
             info_hash_v1: torrent.handle.info_hash(),
         })
+    }
+
+    /// The torrent that this process can control and that has its payload at
+    /// `content_path`, as given by [`MetainfoDescriptor::content_path`]. As in
+    /// [`Self::recover_committed`], the hash alone proves nothing, because
+    /// another job can have the same torrent in another folder.
+    pub fn identity_at(&self, hash: &str, content_path: &Path) -> Option<EngineIdentity> {
+        let identity = self.identity_by_hash(hash)?;
+        let torrent = self.by_hash.get(hash)?;
+        let descriptor = inspect_metainfo(
+            &torrent.metainfo().ok()?,
+            self.session.proxy_enabled,
+            self.session.dht_enabled,
+        )
+        .ok()?;
+        let root = torrent.config.output_root.as_deref();
+        let root = root.unwrap_or(&self.session.output_root);
+        (self.is_controllable(&identity)
+            && descriptor.content_path(root, torrent.config.layout) == content_path)
+            .then_some(identity)
     }
 
     fn handle(&self, identity: &EngineIdentity) -> Option<&TorrentHandle> {
@@ -3404,6 +3455,46 @@ mod restart_tests {
 
     fn phase(registry: &TorrentRegistry, identity: &EngineIdentity) -> TorrentPhase {
         registry.stats(identity).unwrap().phase
+    }
+
+    #[test]
+    fn deleting_a_payload_leaves_other_files_and_shared_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = |path: &str| (PathBuf::from(path), 1);
+        let mut torrent = MetainfoDescriptor {
+            info_hash_v1: String::new(),
+            name: "Name".into(),
+            multi_file: true,
+            files: vec![file("a.bin"), file("in/b.bin"), file("in/deep/c.bin")],
+            total_bytes: 3,
+        };
+        let write = |folder: &Path| {
+            std::fs::create_dir_all(folder.join("in/deep")).unwrap();
+            for (path, _) in [file("a.bin"), file("in/b.bin"), file("in/deep/c.bin")] {
+                std::fs::write(folder.join(path), b"x").unwrap();
+            }
+        };
+        let root = tmp.path().join("root");
+        let folder = root.join("Name");
+
+        write(&folder);
+        std::fs::write(folder.join("in/other"), b"x").unwrap();
+        std::fs::remove_file(folder.join("a.bin")).unwrap();
+        let shared = PayloadLayout::SharedRoot;
+        torrent.delete_payload(&root, shared).unwrap();
+        assert!(folder.join("in/other").is_file());
+        assert!(!folder.join("in/b.bin").exists() && !folder.join("in/deep").exists());
+
+        std::fs::remove_file(folder.join("in/other")).unwrap();
+        write(&folder);
+        torrent.delete_payload(&root, shared).unwrap();
+        assert!(!folder.exists() && root.is_dir());
+
+        torrent.multi_file = false;
+        torrent.files = vec![file("Name")];
+        std::fs::write(&folder, b"x").unwrap();
+        torrent.delete_payload(&root, shared).unwrap();
+        assert!(!folder.exists() && root.is_dir());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
