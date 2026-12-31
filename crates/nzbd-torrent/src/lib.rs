@@ -735,7 +735,7 @@ impl TorrentSession {
     ) -> Result<Self, TorrentError> {
         use librqbit::storage::StorageFactoryExt;
         let storage = disk_faults::FaultyStorageFactory(faults).boxed();
-        Self::start_internal(output_root, config, None, Some(storage)).await
+        Self::start_internal(output_root, config, Some(Vec::new()), Some(storage)).await
     }
 
     /// Start a DHT session against only the supplied bootstrap nodes.

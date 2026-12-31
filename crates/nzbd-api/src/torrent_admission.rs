@@ -132,10 +132,26 @@ impl Association {
     /// starts again at zero.
     fn reattach(&mut self, identity: nzbd_torrent::EngineIdentity) {
         self.identity = identity;
+        self.keep_uploads();
+    }
+
+    /// Keep the uploads counted so far, because the engine counts from zero
+    /// each time the torrent goes live.
+    fn keep_uploads(&mut self) {
         let origin = self.engine_uploaded_origin.unwrap_or(0);
         self.uploaded_base += self.last_engine_uploaded.saturating_sub(origin);
         self.engine_uploaded_origin = Some(0);
         self.last_engine_uploaded = 0;
+    }
+
+    /// The torrent's uploads so far, given the engine's current count.
+    fn count_uploads(&mut self, engine_uploaded: u64) -> u64 {
+        if engine_uploaded < self.last_engine_uploaded {
+            self.keep_uploads();
+        }
+        let origin = *self.engine_uploaded_origin.get_or_insert(engine_uploaded);
+        self.uploaded_base
+            .saturating_add(engine_uploaded.saturating_sub(origin))
     }
 
     /// Whether a sample shows new verified data, or uploads once the payload
@@ -869,10 +885,8 @@ impl TorrentAdmissionService {
                 .iter()
                 .map(|(path, _)| path.clone())
                 .collect();
-            let identities = self
-                .registry
-                .lock()
-                .await
+            let mut registry = self.registry.lock().await;
+            let identities = registry
                 .restore_selected([nzbd_torrent::RestoreDescriptor {
                     metainfo: bytes,
                     expected_info_hash_v1: request.info_hash_v1,
@@ -884,6 +898,7 @@ impl TorrentAdmissionService {
                 }])
                 .await?;
             if let Some(identity) = identities.into_iter().next() {
+                let engine_uploaded_origin = upload_origin(&registry, &identity);
                 self.associations.lock().await.insert(
                     job.id,
                     Association {
@@ -894,7 +909,7 @@ impl TorrentAdmissionService {
                         content_path,
                         files,
                         uploaded_base: torrent.uploaded_bytes,
-                        engine_uploaded_origin: None,
+                        engine_uploaded_origin,
                         last_engine_progress: torrent.downloaded_bytes,
                         last_engine_scanned: 0,
                         last_engine_uploaded: 0,
@@ -1407,6 +1422,7 @@ impl TorrentAdmissionService {
                 )
                 .await?
         };
+        let engine_uploaded_origin = upload_origin(&registry, &identity);
         self.associations.lock().await.insert(
             id,
             Association {
@@ -1417,7 +1433,7 @@ impl TorrentAdmissionService {
                 content_path: descriptor.content_path(&record.payload_root, layout),
                 files: descriptor.files.into_iter().map(|(path, _)| path).collect(),
                 uploaded_base: record.uploaded_bytes,
-                engine_uploaded_origin: None,
+                engine_uploaded_origin,
                 last_engine_progress: record.downloaded_bytes,
                 last_engine_scanned: 0,
                 last_engine_uploaded: 0,
@@ -1997,7 +2013,7 @@ async fn run_backend_executor(
                 .await
             }
             BackendCommand::PauseForStorage { job } => {
-                apply_pause_resume(job, true, StopReason::StorageFull, &registry, &associations)
+                apply_pause_resume(job, true, StopReason::StorageHold, &registry, &associations)
                     .await
             }
             BackendCommand::PauseForScheduler { job } => {
@@ -2130,12 +2146,7 @@ async fn publish_backend_state(
             let Some(association) = associations.get_mut(&job) else {
                 continue;
             };
-            let origin = *association
-                .engine_uploaded_origin
-                .get_or_insert(stats.uploaded_bytes);
-            let uploaded_bytes = association
-                .uploaded_base
-                .saturating_add(stats.uploaded_bytes.saturating_sub(origin));
+            let uploaded_bytes = association.count_uploads(stats.uploaded_bytes);
             let worked = association.does_its_work(&stats);
             let progressed = association.advanced(&stats);
             if worked {
@@ -2365,6 +2376,12 @@ async fn apply_pause_resume(
         return None;
     }
     let result = if pause {
+        // The last count before the engine drops it. A later start could pass
+        // it before the next poll, which would then see no restart.
+        if let Some(stats) = registry.stats(&association.identity) {
+            association.count_uploads(stats.uploaded_bytes);
+            association.last_engine_uploaded = stats.uploaded_bytes;
+        }
         registry.pause(&association.identity).await
     } else {
         issue_start(&mut registry, association).await
@@ -2373,6 +2390,7 @@ async fn apply_pause_resume(
         Ok(()) => {
             association.applied_pause = Some(pause);
             if pause {
+                association.keep_uploads();
                 association.start_after_check = false;
                 Some(BackendFact::Stopped {
                     job,
@@ -2387,6 +2405,16 @@ async fn apply_pause_resume(
         // that disappeared is terminal; any other refusal is retryable.
         Err(error) => Some(control_error_fact(job, error)),
     }
+}
+
+/// The engine's upload count at which a torrent joins the queue. One that is
+/// paused has uploaded nothing since it was added. What a running one uploaded
+/// so far may be in the queue's total already, so its first sample decides.
+fn upload_origin(
+    registry: &TorrentRegistry,
+    identity: &nzbd_torrent::EngineIdentity,
+) -> Option<u64> {
+    (registry.is_paused(identity) == Some(true)).then_some(0)
 }
 
 fn engine_phase(registry: &TorrentRegistry, association: &Association) -> Option<EnginePhase> {
@@ -3927,7 +3955,10 @@ mod tests {
             disk.set_full(disk_full);
             let session = TorrentSession::start_with_disk_faults_for_test(
                 tmp.path().join("payload"),
-                TorrentSessionConfig::default(),
+                TorrentSessionConfig {
+                    listen_port_range: Some(30_000..60_000),
+                    ..Default::default()
+                },
                 disk.0.clone(),
             )
             .await
@@ -4041,6 +4072,53 @@ mod tests {
             assert!(found.is_ok(), "expected {wanted:?}, got {other:?}");
         }
 
+        /// Let a new peer download the whole payload from this torrent alone.
+        async fn serve_a_peer(&self, name: &str) {
+            let peer = TorrentSession::start_with_dht_bootstrap_for_test(
+                self.tmp.path().join(name),
+                TorrentSessionConfig::default(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            let port = self.session.tcp_listen_port().unwrap();
+            let download = peer
+                .add_metainfo(
+                    swarm_metainfo(Self::PAYLOAD, false).0,
+                    TorrentAddConfig {
+                        initial_peers: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))],
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                download.wait_until_completed(),
+            )
+            .await
+            .expect("the peer finishes")
+            .unwrap();
+            peer.stop().await;
+        }
+
+        async fn wait_for_uploads(&mut self, wanted: u64) {
+            let mut seen = 0;
+            let found = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while seen < wanted {
+                    if let Some(progress) = self.owner.latest_progress().get(&Self::JOB) {
+                        seen = progress.uploaded_bytes;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            assert!(
+                found.is_ok(),
+                "expected {wanted} uploaded bytes, got {seen}"
+            );
+        }
+
         async fn stop(self) {
             drop(self.owner);
             self.executor.await.unwrap();
@@ -4061,6 +4139,41 @@ mod tests {
             .command(ControlledTorrent::START, ControlledTorrent::STARTED)
             .await;
         torrent.wait_until_finished().await;
+        torrent.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn uploads_before_and_after_a_pause_are_both_counted() {
+        let payload = ControlledTorrent::PAYLOAD.len() as u64;
+        let mut torrent = ControlledTorrent::admitted().await;
+        torrent
+            .command(ControlledTorrent::START, ControlledTorrent::STARTED)
+            .await;
+        torrent.wait_until_finished().await;
+        torrent.serve_a_peer("first").await;
+        // Paused at once, before a poll has to have seen the last uploads.
+        torrent
+            .command(ControlledTorrent::PAUSE, ControlledTorrent::PAUSED)
+            .await;
+        torrent
+            .command(ControlledTorrent::START, ControlledTorrent::STARTED)
+            .await;
+        torrent.serve_a_peer("second").await;
+        torrent.wait_for_uploads(2 * payload).await;
+        torrent.stop().await;
+    }
+
+    /// A torrent added paused has uploaded nothing yet, so what its first
+    /// sample reports was all uploaded since.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn uploads_before_the_first_sample_are_counted() {
+        let torrent = ControlledTorrent::admitted().await;
+        let registry = torrent.registry.clone();
+        let mut association = torrent.associations.lock().await[&ControlledTorrent::JOB].clone();
+        association.uploaded_base = 100;
+        association.engine_uploaded_origin =
+            upload_origin(&*registry.lock().await, &torrent.identity);
+        assert_eq!(association.count_uploads(30), 130);
         torrent.stop().await;
     }
 
@@ -4137,7 +4250,11 @@ mod tests {
                 BackendCommand::PauseForStorage {
                     job: ControlledTorrent::JOB,
                 },
-                ControlledTorrent::DISK_FULL,
+                // Not a full-disk report: no write failed.
+                BackendFact::Stopped {
+                    job: ControlledTorrent::JOB,
+                    reason: StopReason::StorageHold,
+                },
             )
             .await;
         assert_eq!(restarts(&torrent).await, 1);
