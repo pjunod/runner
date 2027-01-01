@@ -50,7 +50,7 @@ use nzbd_types::{
     FileId, Health, Job, JobId, JobKind, JobStatus, PostStage, SegmentState, ServerDef, ServerId,
     StageSpan, TorrentControlIntent, TorrentPayloadDisposition, TorrentPhase, TorrentRemovalIntent,
 };
-use persistence_worker::{IoResult, PersistResult, Persistence};
+use persistence_worker::{IoResult, PersistResult, Persistence, SnapshotWaiter};
 #[cfg(test)]
 #[path = "owner_batch_tests.rs"]
 mod batch_tests;
@@ -374,6 +374,10 @@ pub(crate) enum QueueCommand {
     },
     RecoveryDocument {
         reply: oneshot::Sender<nzbd_state::QueueSnapshotDoc>,
+    },
+    JobMetadata {
+        job: JobId,
+        reply: oneshot::Sender<Option<Box<Job>>>,
     },
     RemoveOrphanTorrentSource {
         job: JobId,
@@ -1339,6 +1343,10 @@ pub(crate) struct Owner {
     terminal_store_dir: PathBuf,
     persistence: Persistence,
     persistence_callbacks: HashMap<u64, Continuation>,
+    /// One whole-queue copy at most is queued or being written.
+    snapshot_in_flight: bool,
+    /// Saves requested meanwhile; the next capture covers all of them.
+    snapshot_waiters: Vec<SnapshotWaiter>,
     // Saturated journal admission is covered by one coalesced owner snapshot.
     // Stop leasing until that snapshot durably covers the latest accepted fact.
     journal_checkpoint: Option<u64>,
@@ -1917,6 +1925,8 @@ impl Owner {
                 engine_tx.clone(),
             ),
             persistence_callbacks: HashMap::new(),
+            snapshot_in_flight: false,
+            snapshot_waiters: Vec::new(),
             journal_checkpoint: None,
             journal_checkpoint_inflight: false,
             journal_checkpoint_retry_at: Instant::now(),
@@ -2070,6 +2080,7 @@ impl Owner {
             let writers_stopped = writers.iter().all(|writer| *writer.stopped.borrow());
             let workers_stopped = self.tracker.len() <= 1;
             let callbacks_drained = self.persistence_callbacks.is_empty()
+                && self.snapshot_waiters.is_empty()
                 && self.io_callbacks.is_empty()
                 && self.payload_active.is_empty()
                 && self.payload_waiting.is_empty()
@@ -3176,7 +3187,15 @@ impl Owner {
                 let _ = reply.send(());
             }
             QueueCommand::RecoveryDocument { reply } => {
-                let _ = reply.send(self.state.to_doc());
+                // Nobody is left to read it once the caller has timed out.
+                if !reply.is_closed() {
+                    let _ = reply.send(self.state.to_doc());
+                }
+            }
+            QueueCommand::JobMetadata { job, reply } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.state.job(job).cloned().map(Box::new));
+                }
             }
             QueueCommand::RemoveOrphanTorrentSource { job, reply } => {
                 let linked = self

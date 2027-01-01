@@ -51,6 +51,16 @@ enum Request {
 // non-append request is retained as the next FIFO barrier, never overtaken.
 const JOURNAL_BATCH_RECORDS: usize = 32;
 
+/// Callers that may wait for one capture; the lane's own slot count.
+const MAX_SNAPSHOT_WAITERS: usize = 256;
+
+/// A caller waiting for the next snapshot to become durable.
+pub(super) struct SnapshotWaiter {
+    /// The caller was promised the shared queue, not a worker's local store.
+    authoritative: bool,
+    continuation: Continuation,
+}
+
 struct JournalAppend {
     revision: u64,
     record: JournalRecord,
@@ -346,6 +356,7 @@ impl Owner {
         if let Some(callback) = self.io_callbacks.remove(&revision) {
             callback(self, result);
         }
+        self.capture_snapshot();
         // State-lane completions free admission capacity too. Give retained
         // journal facts priority, then resume bounded recovery prerequisites.
         self.retry_journal_checkpoint();
@@ -353,12 +364,69 @@ impl Owner {
         self.start_verifications();
     }
 
+    /// Run `continuation` once a snapshot holding the current state is durable.
+    ///
+    /// A snapshot is a copy of the whole queue, so at most one exists at a
+    /// time. While it is being written, later requests wait here as
+    /// continuations only and share the next capture, which is taken after
+    /// all of them and therefore covers every change they made. The lane's
+    /// slot count bounds requests; this bounds the bytes those requests own.
     pub(super) fn persist_then(
         &mut self,
         continuation: impl FnOnce(&mut Owner, bool) + Send + 'static,
     ) {
         if self.persistence_fenced || (!self.persist && !self.worker_mode) {
             continuation(self, false);
+            return;
+        }
+        let refused = if self.snapshot_in_flight {
+            self.snapshot_waiters.len() >= MAX_SNAPSHOT_WAITERS
+        } else {
+            self.persistence.tx.capacity() == 0
+        };
+        if refused {
+            self.dirty = true;
+            tracing::error!("bounded persistence lane unavailable");
+            continuation(self, false);
+            return;
+        }
+        self.snapshot_waiters.push(SnapshotWaiter {
+            authoritative: self.persist,
+            continuation: Box::new(continuation),
+        });
+        if self.snapshot_in_flight {
+            // Not captured yet: the periodic save must still see the change.
+            self.dirty = true;
+        } else {
+            self.capture_snapshot();
+        }
+    }
+
+    /// Capture the state once for everyone waiting, unless a capture is still
+    /// being written. Every lane completion calls this again, so a full lane
+    /// only delays the waiters.
+    fn capture_snapshot(&mut self) {
+        if self.snapshot_in_flight || self.snapshot_waiters.is_empty() {
+            return;
+        }
+        // Authority may have been lost since a request was made. A worker
+        // store write must not acknowledge a promise about the shared queue.
+        let writable = !self.persistence_fenced && (self.persist || self.worker_mode);
+        let authoritative = self.persist;
+        let (waiters, refused): (Vec<_>, Vec<_>) = std::mem::take(&mut self.snapshot_waiters)
+            .into_iter()
+            .partition(|waiter| writable && (authoritative || !waiter.authoritative));
+        self.snapshot_waiters = waiters;
+        if !refused.is_empty() {
+            self.dirty = true;
+            for waiter in refused {
+                (waiter.continuation)(self, false);
+            }
+            // A continuation may itself have captured, or changed authority.
+            return self.capture_snapshot();
+        }
+        // Only the owner sends on this lane, so the free slot cannot vanish.
+        if self.persistence.tx.capacity() == 0 {
             return;
         }
         self.sync_lifecycle_timings();
@@ -368,6 +436,7 @@ impl Owner {
         self.state.sync_url_admission_receipts();
         refresh_url_admission_custodies(&mut self.state.url_admission_receipts, &self.artifacts);
 
+        let waiters = std::mem::take(&mut self.snapshot_waiters);
         let revision = fresh_epoch();
         let request = Request::Snapshot {
             revision,
@@ -388,17 +457,29 @@ impl Owner {
                         .map(|job| job.id),
                 )
                 .collect(),
-            authoritative: self.persist,
+            authoritative,
             guard: self.persist.then(|| self.persist_guard.clone()).flatten(),
         };
         if !self.persistence.send(request) {
+            // The lane thread is gone; no later completion can retry this.
             self.dirty = true;
             tracing::error!("bounded persistence lane unavailable");
-            continuation(self, false);
+            for waiter in waiters {
+                (waiter.continuation)(self, false);
+            }
             return;
         }
-        self.persistence_callbacks
-            .insert(revision, Box::new(continuation));
+        self.snapshot_in_flight = true;
+        self.persistence_callbacks.insert(
+            revision,
+            Box::new(move |owner, committed| {
+                // `snapshot_in_flight` is still set: saves requested by these
+                // continuations gather into one following capture.
+                for waiter in waiters {
+                    (waiter.continuation)(owner, committed);
+                }
+            }),
+        );
         self.dirty = false;
         self.last_save = Instant::now();
     }
@@ -517,6 +598,10 @@ impl Owner {
         if let Some(callback) = self.persistence_callbacks.remove(&revision) {
             callback(self, ok);
         }
+        if result.snapshot {
+            self.snapshot_in_flight = false;
+        }
+        self.capture_snapshot();
         self.retry_journal_checkpoint();
     }
     pub(super) async fn flush_shutdown_state(&mut self) -> bool {
