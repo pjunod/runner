@@ -961,12 +961,9 @@ pub(crate) async fn reconcile_one(shared: &Arc<LeaderShared>) -> Result<(), Stri
         let restore_queue = if let Some(durable_keep) = value.queue_keep {
             shared
                 .engine
-                .recovery_document()
+                .queue_job_metadata(nzbd_types::JobId(value.job))
                 .await
                 .map_err(|error| error.to_string())?
-                .jobs
-                .iter()
-                .find(|job| job.id.0 == value.job)
                 .is_some_and(|job| {
                     !matches!(job.status, nzbd_types::JobStatus::Deleted)
                         && job

@@ -1,5 +1,23 @@
 # nzbd — Project Status
 
+## Pending saves no longer each hold a copy of the queue — 2027-01-01 (no version bump)
+
+Runner on nuc4 grew to 25-29 GB and the kernel killed it 123 times in a day.
+Its queue had 218 jobs with 4.46 million segments (538 MB as JSON), about half
+a gigabyte per copy in memory. Two things copied all of it:
+
+- Every state change that must be durable queued its own copy for the disk
+  thread. The thread's queue is limited to 256 requests, which did not limit
+  the copies inside them, so a slow disk filled the memory. Now one copy exists
+  at a time. Changes made while it is written wait for the next one, which is
+  taken after them and covers them all. A failed save still fails every change
+  that waited for it.
+- Each release of a held job copied the queue to read one row, eight at a time
+  every five seconds. It now reads only that row, as do the other lookups of a
+  single job.
+
+Two tests measure the allocated memory and fail on the old code.
+
 ## A torrent can always be removed — 2026-12-30 (no version bump)
 
 Deleting an unfinished torrent with its data was always refused, because Runner
