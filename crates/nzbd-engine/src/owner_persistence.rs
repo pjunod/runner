@@ -200,7 +200,7 @@ fn commit_append_batch(
 pub(super) struct Persistence {
     tx: mpsc::Sender<Request>,
     pending: Arc<AtomicUsize>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    pub(super) thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Persistence {
@@ -379,6 +379,11 @@ impl Owner {
             continuation(self, false);
             return;
         }
+        if self.persistence.tx.is_closed() {
+            // The lane thread died; its completion will never arrive. Capture
+            // again so the failed send refuses this caller and every waiter.
+            self.snapshot_in_flight = false;
+        }
         let refused = if self.snapshot_in_flight {
             self.snapshot_waiters.len() >= MAX_SNAPSHOT_WAITERS
         } else {
@@ -399,6 +404,20 @@ impl Owner {
             self.dirty = true;
         } else {
             self.capture_snapshot();
+        }
+    }
+
+    /// Run `action` once every save requested so far has settled. Lane work
+    /// that must not overtake a save without using its continuation goes
+    /// through here: a waiting save is not in the lane yet.
+    pub(super) fn after_requested_saves(
+        &mut self,
+        action: impl FnOnce(&mut Owner) + Send + 'static,
+    ) {
+        if self.snapshot_waiters.is_empty() {
+            action(self);
+        } else {
+            self.persist_then(move |owner, _| action(owner));
         }
     }
 

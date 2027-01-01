@@ -891,3 +891,57 @@ async fn a_waiting_authority_save_is_refused_after_authority_is_lost() {
     assert_eq!(results.try_iter().collect::<Vec<_>>(), vec![true, false]);
     owner.drain_shutdown_results(&mut messages).await;
 }
+
+/// An adoption loads the shared queue on the same lane. It used to run behind
+/// every requested removal; one still waiting for its save must not be passed.
+#[tokio::test]
+async fn authority_adoption_waits_for_removals_that_are_not_saved_yet() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut owner, _adapter, mut messages) = owner_fixture(&temp);
+    pump_idle(&mut owner, &mut messages).await;
+    large_queue(&mut owner, 3, 1);
+    owner.persist = false;
+    owner.worker_mode = true;
+    owner.persist_guard = Some(Arc::new(|| true));
+    let release = block_lane(&mut owner).await;
+    assert!(owner.remove_job_silent(JobId(1)));
+    assert!(owner.remove_job_silent(JobId(2)));
+    assert!(!owner.snapshot_waiters.is_empty());
+    let (done, results) = std::sync::mpsc::channel();
+    owner.adopt_authority_then(move |owner, result| {
+        done.send((result.is_ok(), owner.retiring_writers.is_empty()))
+            .unwrap();
+    });
+    release.send(()).unwrap();
+    pump_idle(&mut owner, &mut messages).await;
+    assert_eq!(results.try_iter().collect::<Vec<_>>(), vec![(true, true)]);
+    owner.drain_shutdown_results(&mut messages).await;
+}
+
+#[tokio::test]
+async fn a_dead_lane_refuses_saves_instead_of_parking_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut owner, _adapter, mut messages) = owner_fixture(&temp);
+    pump_idle(&mut owner, &mut messages).await;
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    owner.io_then(
+        move || -> Result<(), nzbd_state::StateError> {
+            gate.recv().unwrap();
+            panic!("simulated lane death");
+        },
+        |_, _| {},
+    );
+    let (done, results) = std::sync::mpsc::channel();
+    for name in ["queued", "waiting"] {
+        let done = done.clone();
+        owner.persist_then(move |_, ok| done.send((name, ok)).unwrap());
+    }
+    release.send(()).unwrap();
+    let lane = owner.persistence.thread.take().unwrap();
+    assert!(lane.join().is_err());
+    owner.persist_then(move |_, ok| done.send(("later", ok)).unwrap());
+    assert_eq!(
+        results.try_iter().collect::<Vec<_>>(),
+        vec![("waiting", false), ("later", false)]
+    );
+}

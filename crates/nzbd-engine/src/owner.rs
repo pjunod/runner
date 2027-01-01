@@ -3208,12 +3208,16 @@ impl Owner {
                     let _ = reply.send(false);
                 } else {
                     let sources = self.pending_sources.clone();
-                    self.io_then(
-                        move || sources.remove(job),
-                        move |_, result| {
-                            let _ = reply.send(result.is_ok());
-                        },
-                    );
+                    // The cancel that unlinked it must be durable first, or a
+                    // crash leaves a queued admission without its source.
+                    self.after_requested_saves(move |owner| {
+                        owner.io_then(
+                            move || sources.remove(job),
+                            move |_, result| {
+                                let _ = reply.send(result.is_ok());
+                            },
+                        );
+                    });
                 }
             }
             QueueCommand::ReserveTorrentAdmission {
@@ -6579,6 +6583,15 @@ impl Owner {
     }
 
     fn adopt_authority_then(
+        &mut self,
+        callback: impl FnOnce(&mut Owner, Result<(), nzbd_state::StateError>) + Send + 'static,
+    ) {
+        // A removal still waiting for its save keeps its job's retirement
+        // fence, which refuses the new projection. Settle those first.
+        self.after_requested_saves(move |owner| owner.load_authority_then(callback));
+    }
+
+    fn load_authority_then(
         &mut self,
         callback: impl FnOnce(&mut Owner, Result<(), nzbd_state::StateError>) + Send + 'static,
     ) {

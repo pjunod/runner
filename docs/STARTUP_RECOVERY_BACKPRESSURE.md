@@ -189,6 +189,8 @@ Requests share the result of their capture: success acknowledges all of them,
 failure refuses all. A request made while this node held the queue is refused,
 not written to the worker store, if authority is lost before its capture.
 
-Nothing may rely on lane order between `persist_then` and a later request; use
-the continuation. Reading one job uses `queue_job_metadata`, never
+Nothing may rely on lane order between `persist_then` and a later request: a
+waiting save is not in the lane yet. Use the continuation, or
+`after_requested_saves` where the save was requested elsewhere, as authority
+adoption and orphan torrent source removal do. Reading one job uses `queue_job_metadata`, never
 `recovery_document`.
