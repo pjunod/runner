@@ -10,8 +10,9 @@ const MAX_JOBS: usize = 4096;
 const MAX_BUDGET: usize = 768 * 1024 * 1024;
 // Covers both hash tables, entry headers and capacity slack at MAX_JOBS.
 const MAP_RESERVE: usize = 16 * 1024 * 1024;
-// Article ids barely compress: a queue at the 1 GiB document limit needs about
-// 310 MiB. Giving up below that costs a whole plain-text copy on every save.
+// The incident queue of 2027-01-01 stored 518 MB of JSON as 153 MB. At that
+// ratio the 1 GiB document limit needs about 305 MiB, and giving up earlier
+// costs a whole plain-text copy on every save.
 const MAX_STAGED_FRAMES: usize = 384 * 1024 * 1024;
 const MAX_JOB_FRAGMENT: usize = 128 * 1024 * 1024;
 
@@ -34,8 +35,11 @@ impl Frame {
     fn new(raw: &[u8], comma: bool) -> Result<Self, StateError> {
         let mut crc = crc32fast::Hasher::new();
         crc.update(raw);
+        let mut bytes = snapshot_codec::encode_frame(raw)?;
+        // Frames are the bulk of the cache; do not keep their growth slack.
+        bytes.shrink_to_fit();
         Ok(Self {
-            bytes: snapshot_codec::encode_frame(raw)?,
+            bytes,
             raw_len: raw.len() as u64,
             crc,
             comma,
@@ -344,9 +348,10 @@ fn same_file(old: &FileEntry, encoded: &SegmentListId, file: &FileEntry) -> bool
 }
 
 // Count what an entry keeps, in capacities rather than serialized lengths,
-// including containers and every owned string. Article records are not kept. Double requested capacity plus 64 bytes per
-// allocation supplies allocator/slack headroom; the real-process benchmark
-// reports RSS separately rather than claiming this estimate is an RSS limit.
+// including containers and every owned string. Article records are not kept.
+// Double requested capacity plus 64 bytes per allocation supplies
+// allocator/slack headroom; the real-process benchmark reports RSS separately
+// rather than claiming this estimate is an RSS limit.
 fn allocation(capacity: usize) -> usize {
     if capacity == 0 {
         0

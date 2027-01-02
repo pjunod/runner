@@ -199,6 +199,11 @@ more encoding. Do not add interior mutability to `Segment`; it would break this.
 runs a real engine on a synthetic queue of that size and reports requested and
 resident memory through startup, saves, bursts of adds and idle.
 
+On Linux (glibc 2.35, 16 worker threads) the previous build rose from 1,255 MB
+to 3,757 MB resident over 72 small and 6 large additions while requesting only
+929 MB; `malloc_trim` returned it to 960 MB, which identifies allocator retention
+rather than a leak. This build stayed between 714 and 747 MB.
+
 ### Native CPU qualification
 
 A read-only, network-isolated benchmark on nuc3's actual 240,853,207-byte

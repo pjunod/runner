@@ -1,5 +1,28 @@
 # nzbd — Project Status
 
+## A large queue is held in memory once — 2027-01-01 (no version bump)
+
+The fix below limited waiting saves, but Runner still copied every article
+record (about half a gigabyte for 4.46 million segments) each time it saved,
+and kept a second set to recognize unchanged jobs. Copying and freeing millions
+of small strings also left the allocator holding memory it could not return, so
+each save could raise the process size for good.
+
+Copies of a job now share its article lists, and only a file that changes gets
+its own. The saved file, the order of saves and what a save confirms are the
+same as before.
+
+Measured on Linux with a synthetic queue of that size:
+
+| | Before | Now |
+|---|---|---|
+| After startup | 1,255 MB | 714 MB |
+| After 72 small and 6 large additions | 3,757 MB, still rising | 747 MB, flat |
+
+The version that was killed reached 22 GB in the same test on a Mac.
+`queue_memory_bench` in `nzbd-engine` repeats it. Active downloads at this size
+were not measured.
+
 ## Pending saves no longer each hold a copy of the queue — 2027-01-01 (no version bump)
 
 Runner on nuc4 grew to 25-29 GB and the kernel killed it 123 times in a day.
