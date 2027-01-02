@@ -1,5 +1,12 @@
 # nzbd — Project Status
 
+## The queue page shows work in progress first — 2027-01-02 (no version bump)
+
+**Waiting to post-process** sat above the processing stages, so a long backlog
+pushed the jobs being unpacked, repaired or moved down the page. It now sits
+directly above **Waiting**, and both waiting sections come last. The web page
+and the mobile app use the same order.
+
 ## A pause no longer fails a job that is fetching repair files — 2027-01-02 (no version bump)
 
 Repair waits up to `par_fetch_timeout_secs` (600) for the PAR2 files it asked

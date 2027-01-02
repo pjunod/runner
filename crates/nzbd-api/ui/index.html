@@ -2266,7 +2266,9 @@ function currentPostStage(j) {
 // The queue answers "what is this machine doing" before it answers "what is
 // next", so every job that is MOVING sits under a heading naming the thing
 // it is doing, and everything still waiting for a turn stays in one list in
-// the order you put it in.
+// the order you put it in. Both waiting sections come last, so a long wait
+// for a post-processing slot never pushes running work down the page. The
+// mobile app keeps the same order (mobile/src/queueSections.ts).
 //
 // The split is not cosmetic. Only jobs in the download queue contend for
 // position, so only they need `move up` / `move down` — a job three
@@ -2286,8 +2288,6 @@ const SECTIONS = [
     tip: "Retrieving the torrent source or metadata from peers." },
   { key: "checking", label: "Checking files",
     tip: "Verifying selected files against torrent piece hashes." },
-  { key: "post_queued", label: "Waiting to post-process",
-    tip: "Downloaded, waiting for a post-processing slot. Raise [post] strategy to run more at once." },
   { key: "renaming", label: "Renaming",
     tip: "Recovering real filenames from the par2 set or the archive headers." },
   { key: "verifying", label: "Checking integrity",
@@ -2310,6 +2310,8 @@ const SECTIONS = [
     tip: "Held, failed, or missing files. These jobs need intervention before they can continue." },
   { key: "paused", label: "Paused", collapsible: true,
     tip: "Manually paused jobs. Resume a job to return it to the download queue." },
+  { key: "post_queued", label: "Waiting to post-process",
+    tip: "Downloaded, waiting for a post-processing slot. Raise [post] strategy to run more at once." },
   { key: "waiting", label: "Waiting", ordered: true, collapsible: true,
     tip: "In the queue, in your order. These are the jobs move up / move down act on." },
 ];

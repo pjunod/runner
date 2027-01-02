@@ -42,7 +42,6 @@ export const QUEUE_SECTIONS: readonly QueueSectionDefinition[] = [
   { key: 'fetching', label: 'Fetching NZB', ordered: true },
   { key: 'torrent_metadata', label: 'Fetching torrent metadata', ordered: true },
   { key: 'checking', label: 'Checking files', ordered: false },
-  { key: 'post_queued', label: 'Waiting to post-process', ordered: false },
   { key: 'renaming', label: 'Renaming', ordered: false },
   { key: 'verifying', label: 'Checking integrity', ordered: false },
   { key: 'repairing', label: 'Repairing', ordered: false },
@@ -54,6 +53,7 @@ export const QUEUE_SECTIONS: readonly QueueSectionDefinition[] = [
   { key: 'completed', label: 'Completed', ordered: false, collapsible: true },
   { key: 'attention', label: 'Needs attention', ordered: false, collapsible: true },
   { key: 'paused', label: 'Paused', ordered: false, collapsible: true },
+  { key: 'post_queued', label: 'Waiting to post-process', ordered: false },
   { key: 'waiting', label: 'Waiting', ordered: true, collapsible: true },
 ];
 
