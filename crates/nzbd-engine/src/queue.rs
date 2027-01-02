@@ -1805,6 +1805,20 @@ pub(crate) fn jobs_to_requeue_with_recovery(
         .collect()
 }
 
+/// Is the queue refusing to fetch for this job for now: a pause, a hold or a
+/// reached quota? Work that waits for such a fetch with a time limit must not
+/// count this time. False for a job that is not waiting to download at all.
+///
+/// Low disk space is left out on purpose. The out-of-space latch can belong
+/// to the waiting job itself and clear only when that job ends, so a wait
+/// that outlasted it would never end.
+pub fn fetching_suspended(job: &Job, snapshot: &crate::snapshot::QueueSnapshot) -> bool {
+    matches!(
+        job.status,
+        JobStatus::Queued | JobStatus::Downloading | JobStatus::Paused | JobStatus::Held
+    ) && !job_schedulable(job, snapshot.download_paused || snapshot.quota_reached)
+}
+
 /// Force priority overrides a person's pause (NZBGet semantics), never a
 /// hold: a held job waits for its own release.
 fn job_schedulable(job: &Job, download_paused: bool) -> bool {
@@ -2953,6 +2967,47 @@ mod tests {
         q.job_mut(id).unwrap().status = JobStatus::Held;
         assert!(!job_schedulable(q.job(id).unwrap(), false));
         assert!(!job_schedulable(q.job(id).unwrap(), true));
+    }
+
+    #[test]
+    fn fetching_is_suspended_by_pause_hold_and_quota() {
+        use crate::snapshot::QueueSnapshot;
+        let mut q = QueueState::default();
+        let id = q.admit_nzb("j".into(), &sample_nzb(&[("a.bin", 1)]), None, 0, true);
+        let job = q.job_mut(id).unwrap();
+        let running = QueueSnapshot::default();
+        let paused = QueueSnapshot {
+            download_paused: true,
+            ..Default::default()
+        };
+        let quota = QueueSnapshot {
+            quota_reached: true,
+            ..Default::default()
+        };
+        let disk = QueueSnapshot {
+            disk_low: true,
+            ..Default::default()
+        };
+        assert!(!fetching_suspended(job, &running));
+        assert!(fetching_suspended(job, &paused));
+        assert!(fetching_suspended(job, &quota));
+        assert!(
+            !fetching_suspended(job, &disk),
+            "the waiting job itself may be what keeps the disk latch set"
+        );
+        for status in [JobStatus::Paused, JobStatus::Held] {
+            job.status = status;
+            assert!(fetching_suspended(job, &running));
+        }
+        // Nothing left to fetch: what happens next is not a suspended fetch.
+        job.status = JobStatus::Post {
+            stage: PostStage::ParVerify,
+        };
+        assert!(!fetching_suspended(job, &paused));
+        // Force priority downloads through a pause.
+        job.status = JobStatus::Queued;
+        job.priority = nzbd_types::PRIORITY_FORCE;
+        assert!(!fetching_suspended(job, &paused));
     }
 
     #[test]

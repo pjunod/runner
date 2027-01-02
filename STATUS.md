@@ -1,5 +1,19 @@
 # nzbd — Project Status
 
+## A pause no longer fails a job that is fetching repair files — 2027-01-02 (no version bump)
+
+Repair waits up to `par_fetch_timeout_secs` (600) for the PAR2 files it asked
+for. That clock kept running while downloads were paused or over quota, so ten
+minutes of either failed the job and could delete its source. Pausing or
+resuming the job itself could also end the wait at once, because the queue does
+not answer for a job while it saves that change.
+
+The clock now stops while a pause, hold or quota keeps the queue from fetching
+for the job, and an unanswered read is retried. The job gives up its
+post-processing slot meanwhile, so other jobs can be processed. A cluster
+worker keeps the slot. Low disk space still spends the time: the waiting job
+can itself be what the out-of-space hold waits for.
+
 ## Repair no longer waits behind a long download — 2027-01-02 (no version bump)
 
 A 5.3 GB release with one missing article out of 7,394 failed as beyond repair

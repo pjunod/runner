@@ -2115,6 +2115,8 @@ fn run_pp_lease(
             }
         });
         let ctx = PpCtx {
+            // The leader counts this node's slots by the jobs it has leased.
+            slot: None,
             cancel: initial.cancel.child_token(),
             workers: TaskTracker::new(),
             tag: lease_id.clone(),
