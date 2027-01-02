@@ -1115,8 +1115,11 @@ pub(crate) enum EngineMsg {
         server: ServerId,
         outcome: AttemptOutcome,
     },
+    /// A connection could not be opened, or was lost in use.
     ConnectFailed {
         server: ServerId,
+        /// What went wrong, for the log.
+        error: String,
     },
     WriterFinalized {
         job: JobId,
@@ -2430,7 +2433,7 @@ impl Owner {
                 name,
                 size,
             } => self.accept_file_metadata(job, file, &name, size),
-            EngineMsg::ConnectFailed { server } => self.block_server(server),
+            EngineMsg::ConnectFailed { server, error } => self.block_server(server, &error),
             EngineMsg::WriterFinalized {
                 job,
                 file,
@@ -7355,7 +7358,9 @@ impl Owner {
         }
 
         match verdict {
-            Verdict::RetrySame { block_server } if block_server => self.block_server(server),
+            Verdict::RetrySame { block_server } if block_server => {
+                self.block_server(server, "connection lost")
+            }
             _ => {}
         }
         if exhausted {
@@ -8723,7 +8728,7 @@ impl Owner {
             .is_some_and(|until| *until > Instant::now())
     }
 
-    fn block_server(&mut self, server: ServerId) {
+    fn block_server(&mut self, server: ServerId, error: &str) {
         let until = Instant::now() + self.tuning.retry_interval;
         let newly = self
             .blocked
@@ -8733,6 +8738,7 @@ impl Owner {
             tracing::warn!(
                 server = server.0,
                 secs = self.tuning.retry_interval.as_secs(),
+                error,
                 "server blocked after connection failure — retrying on a timer"
             );
             self.emit(Event::ServerBlocked {
