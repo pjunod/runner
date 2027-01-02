@@ -1189,8 +1189,12 @@ try {
      while the queue scrolls (wide screens; a phone keeps the space). */
   :root[data-layout="marquee"] .overview { margin: 0 0 16px; padding: 14px 20px; gap: 16px 32px;
     background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
-  @media (min-width: 840px) {
-    :root[data-layout="marquee"] .overview:not(.no-storage) { grid-template-columns: minmax(0, 1.1fr) minmax(300px, 1fr); }
+  /* The figures stay on one line. Their column is never narrower than they
+     need, storage takes the rest, and where both do not fit storage goes
+     underneath. The sparkline gives up its width before anything else. */
+  @media (min-width: 1360px) {
+    :root[data-layout="marquee"] .overview:not(.no-storage) { grid-template-columns: minmax(min-content, 1.1fr) minmax(300px, 1fr); }
+    :root[data-layout="marquee"] .overview .stats { align-self: center; }
   }
   /* Sticky only where the screen is tall enough to leave the queue most of
      it: a landscape phone or a short window scrolls the strip away. Sticky
@@ -1225,8 +1229,16 @@ try {
   :root[data-layout="marquee"] .transfer-pair .v { font-size: 16px; }
   :root[data-layout="marquee"] .storage-panel { padding: 0 0 0 24px; background: none; border: 0;
     border-left: 1px solid var(--line); border-radius: 0; box-shadow: none; }
+  @media (min-width: 840px) {
+    :root[data-layout="marquee"] .stats, :root[data-layout="marquee"] .overview.no-storage .stats { flex-wrap: nowrap; column-gap: 20px; }
+    :root[data-layout="marquee"] .stat { flex: none; white-space: nowrap; }
+    :root[data-layout="marquee"] .stat.rate-tile { flex: 0 1 auto; min-width: min-content; grid-template-columns: auto minmax(40px, 120px); }
+    :root[data-layout="marquee"] #spark { width: 100%; }
+    :root[data-layout="marquee"] .transfer-pair { gap: 20px; }
+  }
   :root[data-layout="marquee"] .storage-head b { font-size: 12px; letter-spacing: 0; text-transform: none; color: var(--ink2); }
-  @media (max-width: 839.98px) {
+  @media (max-width: 1359.98px) {
+    :root[data-layout="marquee"] .overview:not(.no-storage) { grid-template-columns: minmax(0, 1fr); }
     :root[data-layout="marquee"] .storage-panel { padding: 12px 0 0; border-left: 0; border-top: 1px solid var(--line); }
   }
 
