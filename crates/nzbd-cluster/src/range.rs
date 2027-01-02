@@ -196,7 +196,7 @@ pub(crate) fn assemble(
         }
     }
     let expected = &mut job.files[file_index];
-    for segment in &mut expected.segments {
+    for segment in expected.segments.make_mut() {
         segment.state = terminal
             .remove(&segment.number)
             .ok_or_else(|| format!("article {} has no accepted range", segment.number))?;

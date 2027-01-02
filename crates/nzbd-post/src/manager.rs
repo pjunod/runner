@@ -2652,7 +2652,8 @@ mod post_pause_tests {
                         len: bytes.len() as u32,
                         crc: crc32fast::hash(bytes),
                     },
-                }],
+                }]
+                .into(),
             }],
             totals: Default::default(),
             status: JobStatus::Completed,
@@ -3085,7 +3086,8 @@ mod admission_tests {
                         len: bytes.len() as u32,
                         crc: crc32fast::hash(bytes),
                     },
-                }],
+                }]
+                .into(),
             }],
             totals: Default::default(),
             status: JobStatus::Completed,
@@ -8476,7 +8478,8 @@ mod decision_tests {
                 len: bytes.len() as u32,
                 crc: crc32fast::hash(bytes),
             },
-        }];
+        }]
+        .into();
         assert_eq!(
             verified_direct_payload_paths(
                 &job(vec![direct.clone()], vec![]),
@@ -8499,7 +8502,7 @@ mod decision_tests {
         .is_empty());
 
         let mut incomplete = file(2, "episode.bin", Some(crc32fast::hash(bytes)));
-        incomplete.segments.clear();
+        incomplete.segments = Default::default();
         assert!(verified_direct_payload_paths(
             &job(vec![incomplete], vec![]),
             &source,
@@ -8730,14 +8733,16 @@ mod decision_tests {
                 len: good.len() as u32,
                 crc: crc32fast::hash(good),
             },
-        }];
+        }]
+        .into();
         let mut bad_file = file(2, "episode-02.rar", None);
         bad_file.segments = vec![Segment {
             message_id: "missing".into(),
             number: 1,
             size: 20,
             state: SegmentState::Failed,
-        }];
+        }]
+        .into();
         let mut continuation_file = file(3, "episode-02.r00", Some(crc32fast::hash(continuation)));
         continuation_file.segments = vec![Segment {
             message_id: "continuation".into(),
@@ -8748,7 +8753,8 @@ mod decision_tests {
                 len: continuation.len() as u32,
                 crc: crc32fast::hash(continuation),
             },
-        }];
+        }]
+        .into();
         let mut request = job(
             vec![good_file, bad_file, continuation_file],
             vec![("monarr-transfer".into(), "failed-pack-token".into())],
@@ -8824,14 +8830,16 @@ mod decision_tests {
                 len: good_bytes.len() as u32,
                 crc: crc32fast::hash(good_bytes),
             },
-        }];
+        }]
+        .into();
         let mut incomplete = file(2, "episode-02.mkv", None);
         incomplete.segments = vec![Segment {
             message_id: "missing-episode".into(),
             number: 1,
             size: 100,
             state: SegmentState::Failed,
-        }];
+        }]
+        .into();
         let mut request = job(
             vec![good, incomplete],
             vec![
@@ -8944,14 +8952,16 @@ mod decision_tests {
                 len: archive_bytes.len() as u32,
                 crc: crc32fast::hash(&archive_bytes),
             },
-        }];
+        }]
+        .into();
         let mut incomplete_archive = file(2, "episode-02.rar", None);
         incomplete_archive.segments = vec![Segment {
             message_id: "missing-rar".into(),
             number: 1,
             size: 20,
             state: SegmentState::Failed,
-        }];
+        }]
+        .into();
         let mut request = job(
             vec![complete_archive, incomplete_archive],
             vec![("monarr-transfer".into(), "failed-archive-token".into())],
@@ -9034,7 +9044,8 @@ mod decision_tests {
                 len: bytes.len() as u32,
                 crc: crc32fast::hash(bytes),
             },
-        }];
+        }]
+        .into();
         let request = job(vec![archive], vec![]);
         let fake = temp.path().join("fake-7z");
         std::fs::write(&fake, "#!/bin/sh\necho 'Input/output error' >&2\nexit 2\n").unwrap();
@@ -9170,14 +9181,16 @@ mod decision_tests {
                 len: good.len() as u32,
                 crc: crc32fast::hash(&good),
             },
-        }];
+        }]
+        .into();
         let mut damaged_file = file(2, "episode-02.mkv", None);
         damaged_file.segments = vec![Segment {
             message_id: "failed".into(),
             number: 1,
             size: damaged_original.len() as u32,
             state: SegmentState::Failed,
-        }];
+        }]
+        .into();
         let mut request = job(
             vec![good_file, damaged_file],
             vec![("monarr-transfer".into(), "failed-par-token".into())],
@@ -9331,21 +9344,24 @@ mod decision_tests {
                 len: good.len() as u32,
                 crc: crc32fast::hash(&good),
             },
-        }];
+        }]
+        .into();
         let mut bad_file = file(2, "episode-02.mkv", None);
         bad_file.segments = vec![Segment {
             message_id: "failed".into(),
             number: 1,
             size: damaged_original.len() as u32,
             state: SegmentState::Failed,
-        }];
+        }]
+        .into();
         let mut intact_file = file(3, "episode-03.mkv", None);
         intact_file.segments = vec![Segment {
             message_id: "failed-but-intact-bytes".into(),
             number: 1,
             size: intact_partial.len() as u32,
             state: SegmentState::Failed,
-        }];
+        }]
+        .into();
         let mut request = job(
             vec![good_file, bad_file, intact_file],
             vec![("monarr-transfer".into(), "mixed-token".into())],
@@ -9558,7 +9574,7 @@ mod decision_tests {
             paused: false,
             groups: vec![],
             date: None,
-            segments: vec![],
+            segments: Default::default(),
             crc32,
             finalized: true,
         }
@@ -9802,7 +9818,8 @@ mod decision_tests {
                     len: bytes.len() as u32,
                     crc: crc32fast::hash(&bytes),
                 },
-            }];
+            }]
+            .into();
             files.push(entry);
         }
         let mut request = job(
@@ -10384,7 +10401,8 @@ mod decision_tests {
                 len: archive_bytes.len() as u32,
                 crc: crc32fast::hash(&archive_bytes),
             },
-        }];
+        }]
+        .into();
         let mut request = job(
             vec![archive],
             vec![
@@ -10507,14 +10525,16 @@ mod decision_tests {
                 len: archive_bytes.len() as u32,
                 crc: crc32fast::hash(&archive_bytes),
             },
-        }];
+        }]
+        .into();
         let mut incomplete = file(2, "incomplete.rar", None);
         incomplete.segments = vec![Segment {
             message_id: "failed".into(),
             number: 1,
             size: 100,
             state: SegmentState::Failed,
-        }];
+        }]
+        .into();
         let cause = "download health 0 did not meet the configured completion threshold";
         let mut request = job(
             vec![archive, incomplete],
@@ -11327,8 +11347,9 @@ mod decision_tests {
                     size,
                     state: SegmentState::Pending,
                 }]
+                .into()
             } else {
-                vec![]
+                Default::default()
             },
             crc32: None,
             finalized: !paused,
@@ -11401,7 +11422,7 @@ mod decision_tests {
                     if !entry.paused {
                         std::fs::write(feeder_dir.join(name), &data).unwrap();
                         entry.finalized = true;
-                        entry.segments[0].state = SegmentState::Done {
+                        entry.segments.make_mut()[0].state = SegmentState::Done {
                             offset: 0,
                             len: data.len() as u32,
                             crc: crc32fast::hash(&data),
@@ -11552,7 +11573,8 @@ mod decision_tests {
                 } else {
                     SegmentState::Failed
                 },
-            }],
+            }]
+            .into(),
             crc32: None,
             finalized: false,
         };
@@ -11593,7 +11615,7 @@ mod decision_tests {
                         let (_, data) = stored.iter().find(|(n, _)| *n == entry.filename).unwrap();
                         std::fs::write(served_dir.join(&entry.filename), data).unwrap();
                         entry.finalized = true;
-                        entry.segments[0].state = SegmentState::Done {
+                        entry.segments.make_mut()[0].state = SegmentState::Done {
                             offset: 0,
                             len: data.len() as u32,
                             crc: crc32fast::hash(data),
@@ -11903,7 +11925,8 @@ mod decision_tests {
                     len: bytes.len() as u32,
                     crc: crc32fast::hash(bytes),
                 },
-            }];
+            }]
+            .into();
             files.push(entry);
         }
         let request = job(files, Vec::new());
@@ -11964,7 +11987,8 @@ mod decision_tests {
                 len: bytes.len() as u32,
                 crc: crc32fast::hash(bytes),
             },
-        }];
+        }]
+        .into();
         let mut request = job(vec![media], vec![("*File:repair:11".into(), "1".into())]);
         assert!(
             verified_direct_payload_paths(&request, &source, &Default::default(), || Ok(()))
@@ -12015,7 +12039,8 @@ mod decision_tests {
                         len: bytes.len() as u32,
                         crc: crc32fast::hash(bytes),
                     },
-                }];
+                }]
+                .into();
                 media
             })
             .collect();
@@ -12030,7 +12055,8 @@ mod decision_tests {
                 len: opaque.len() as u32,
                 crc: crc32fast::hash(opaque),
             },
-        }];
+        }]
+        .into();
         files.push(unknown);
         let mut request = job(files, vec![("monarr-transfer".into(), "books".into())]);
         request.delivery_lifecycle = true;

@@ -9,7 +9,9 @@ use std::path::PathBuf;
 
 pub mod lifecycle;
 pub mod metrics;
+mod segment_list;
 pub use lifecycle::*;
+pub use segment_list::{SegmentList, SegmentListId};
 
 // ---------------------------------------------------------------------------
 // Identifiers
@@ -315,7 +317,7 @@ pub struct FileEntry {
     /// `PropagationDelay`.
     #[serde(default)]
     pub date: Option<i64>,
-    pub segments: Vec<Segment>,
+    pub segments: SegmentList,
     /// Combined CRC32 of the decoded file, available once all segments are done.
     pub crc32: Option<u32>,
     /// Download writer finished: published intact, or privately sealed for repair

@@ -472,11 +472,9 @@ pub(super) fn preserve_intent_changes(restored: &mut Job, current: &Job, provisi
 
 fn normalize(job: &mut Job) {
     for file in &mut job.files {
-        for segment in &mut file.segments {
-            if matches!(segment.state, SegmentState::Leased { .. }) {
-                segment.state = SegmentState::Pending;
-            }
-        }
+        file.segments.update_states(|segment| {
+            matches!(segment.state, SegmentState::Leased { .. }).then_some(SegmentState::Pending)
+        });
     }
     if job.status == JobStatus::Downloading {
         job.status = JobStatus::Queued;
@@ -915,17 +913,14 @@ impl Owner {
         // operator control while the same admission awaits tools.
         for file in &mut candidate.files {
             if let Some(current) = previous.files.iter().find(|current| current.id == file.id) {
-                for segment in &mut file.segments {
-                    if let Some(current) = current
+                file.segments.update_states(|segment| {
+                    current
                         .segments
                         .iter()
                         .find(|current| current.number == segment.number)
-                    {
-                        if matches!(current.state, SegmentState::Done { .. }) {
-                            segment.state = current.state;
-                        }
-                    }
-                }
+                        .map(|current| current.state)
+                        .filter(|state| matches!(state, SegmentState::Done { .. }))
+                });
                 file.finalized |= current.finalized;
             }
         }
@@ -2559,7 +2554,7 @@ mod tests {
             date: None,
             crc32: None,
             finalized: false,
-            segments,
+            segments: segments.into(),
         });
         job
     }
@@ -2946,10 +2941,11 @@ mod tests {
             );
         }
         let mut missing = valid.clone();
-        missing.files[0].segments.pop();
+        let kept = missing.files[0].segments.len() - 1;
+        missing.files[0].segments = missing.files[0].segments[..kept].to_vec().into();
         assert!(imported_payload_plan(&missing, destination).is_err());
         let mut duplicate = valid;
-        duplicate.files[0].segments[1].number = 1;
+        duplicate.files[0].segments.make_mut()[1].number = 1;
         assert!(imported_payload_plan(&duplicate, destination).is_err());
     }
 
@@ -3070,7 +3066,8 @@ mod tests {
                     len: 3,
                     crc: 7,
                 },
-            }],
+            }]
+            .into(),
         });
         assert!(needs_payload(&job));
         normalize(&mut job);

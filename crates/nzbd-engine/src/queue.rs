@@ -129,11 +129,10 @@ impl QueueState {
         // Leases are transient; anything in flight at the crash re-leases.
         for job in &mut state.jobs {
             for file in &mut job.files {
-                for seg in &mut file.segments {
-                    if matches!(seg.state, SegmentState::Leased { .. }) {
-                        seg.state = SegmentState::Pending;
-                    }
-                }
+                file.segments.update_states(|seg| {
+                    matches!(seg.state, SegmentState::Leased { .. })
+                        .then_some(SegmentState::Pending)
+                });
             }
             if matches!(job.status, JobStatus::Downloading) {
                 job.status = JobStatus::Queued;
@@ -330,11 +329,16 @@ impl QueueState {
         self.job_mut(job)?.files.iter_mut().find(|f| f.id == file)
     }
 
-    pub fn segment_mut(&mut self, r: SegRef) -> Option<&mut Segment> {
-        self.file_mut(r.job, r.file)?
-            .segments
-            .iter_mut()
-            .find(|s| s.number == r.seg_number)
+    pub fn segment(&self, r: SegRef) -> Option<&Segment> {
+        let job = self.job(r.job)?;
+        let file = job.files.iter().find(|f| f.id == r.file)?;
+        file.segments.article(r.seg_number)
+    }
+
+    /// Set one article's state; false when the article no longer exists.
+    pub fn set_segment_state(&mut self, r: SegRef, state: SegmentState) -> bool {
+        self.file_mut(r.job, r.file)
+            .is_some_and(|file| file.segments.set_state(r.seg_number, state))
     }
 
     // -- admission -----------------------------------------------------------
@@ -2443,11 +2447,12 @@ mod tests {
             let Some(r) = next_for_server(q, &servers[0], &mut ctx).lease else {
                 break;
             };
-            if let Some(seg) = q.segment_mut(r) {
-                seg.state = SegmentState::Leased {
+            q.set_segment_state(
+                r,
+                SegmentState::Leased {
                     server: servers[0].id,
-                };
-            }
+                },
+            );
             out.push(r.job);
         }
         out
@@ -2796,9 +2801,8 @@ mod tests {
                 seg_number: f.segments[0].number,
             }
         };
-        q.segment_mut(r).unwrap().state = SegmentState::Leased {
-            server: ServerId(1),
-        };
+        let server = ServerId(1);
+        assert!(q.set_segment_state(r, SegmentState::Leased { server }));
         assert!(
             jobs_to_requeue(&q, &none, false, 0).is_empty(),
             "a job with work in flight is never demoted"
@@ -3070,7 +3074,7 @@ mod tests {
         let id = q.admit_nzb("j".into(), &sample_nzb(&[("a.bin", 10)]), None, 0, true);
         let job = q.job_mut(id).unwrap();
         // 9 done, 1 failed: health 900 ≥ critical 850 → completed
-        for (i, s) in job.files[0].segments.iter_mut().enumerate() {
+        for (i, s) in job.files[0].segments.make_mut().iter_mut().enumerate() {
             s.state = if i == 0 {
                 SegmentState::Failed
             } else {
@@ -3087,7 +3091,7 @@ mod tests {
         assert_eq!(health.0, 900);
 
         // 8 failed → health 200 < critical 850 → failed
-        for s in job.files[0].segments.iter_mut().take(8) {
+        for s in job.files[0].segments.make_mut().iter_mut().take(8) {
             s.state = SegmentState::Failed;
         }
         recompute_job_totals(job);

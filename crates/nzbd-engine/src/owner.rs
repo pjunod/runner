@@ -1711,14 +1711,18 @@ impl Owner {
                         file_sizes.insert(rec.file, size);
                     }
                 }
-                if let Some(seg) = state.segment_mut(r) {
-                    if !matches!(seg.state, SegmentState::Done { .. }) {
-                        seg.state = SegmentState::Done {
+                if state
+                    .segment(r)
+                    .is_some_and(|seg| !matches!(seg.state, SegmentState::Done { .. }))
+                {
+                    state.set_segment_state(
+                        r,
+                        SegmentState::Done {
                             offset: rec.offset,
                             len: rec.len,
                             crc: rec.crc32,
-                        };
-                    }
+                        },
+                    );
                 }
             }
             for j in &mut state.jobs {
@@ -6538,14 +6542,19 @@ impl Owner {
                         file: record.file,
                         seg_number: record.segment_number,
                     };
-                    if let Some(segment) = owner.state.segment_mut(reference) {
-                        if !matches!(segment.state, SegmentState::Done { .. }) {
-                            segment.state = SegmentState::Done {
+                    if owner
+                        .state
+                        .segment(reference)
+                        .is_some_and(|segment| !matches!(segment.state, SegmentState::Done { .. }))
+                    {
+                        owner.state.set_segment_state(
+                            reference,
+                            SegmentState::Done {
                                 offset: record.offset,
                                 len: record.len,
                                 crc: record.crc32,
-                            };
-                        }
+                            },
+                        );
                     }
                 }
                 if let Some(record) = owner.state.job_mut(job) {
@@ -6804,11 +6813,11 @@ impl Owner {
                 // granted and preserve the active-download cap.
                 break;
             };
-            let Some(seg) = self.state.segment_mut(r) else {
+            let Some(message_id) = self.state.segment(r).map(|s| s.message_id.to_string()) else {
                 break;
             };
-            seg.state = SegmentState::Leased { server: server_id };
-            let message_id = seg.message_id.to_string();
+            self.state
+                .set_segment_state(r, SegmentState::Leased { server: server_id });
             let started = if let Some(job) = self.state.job_mut(r.job) {
                 if matches!(job.status, JobStatus::Queued) {
                     job.status = JobStatus::Downloading;
@@ -6890,7 +6899,7 @@ impl Owner {
                 file,
                 seg_number: segment.seg_number,
             };
-            let Some(state) = self.state.segment_mut(reference) else {
+            let Some(state) = self.state.segment(reference) else {
                 continue;
             };
             if let SegmentState::Done {
@@ -6995,13 +7004,14 @@ impl Owner {
                 file,
                 seg_number: segment.seg_number,
             };
-            if let Some(state) = self.state.segment_mut(reference) {
-                state.state = SegmentState::Done {
+            self.state.set_segment_state(
+                reference,
+                SegmentState::Done {
                     offset: segment.offset,
                     len: segment.len,
                     crc: segment.crc,
-                };
-            }
+                },
+            );
             if segment.file_size > 0 {
                 self.file_sizes.insert(file, segment.file_size);
             }
@@ -7214,14 +7224,13 @@ impl Owner {
         );
         set_owner_param(&mut record.params, &format!("*File:proof:{}", file.0), None);
         if let Some(entry) = record.files.iter_mut().find(|entry| entry.id == file) {
-            for segment in &mut entry.segments {
-                if matches!(
+            entry.segments.update_states(|segment| {
+                matches!(
                     segment.state,
                     SegmentState::Done { .. } | SegmentState::Leased { .. }
-                ) {
-                    segment.state = SegmentState::Pending;
-                }
-            }
+                )
+                .then_some(SegmentState::Pending)
+            });
             entry.finalized = false;
             entry.crc32 = None;
         }
@@ -7258,13 +7267,14 @@ impl Owner {
         if file_size > 0 {
             self.file_sizes.insert(file, file_size);
         }
-        let Some(seg) = self.state.segment_mut(r) else {
+        let Some(seg) = self.state.segment(r) else {
             return; // job deleted while the write was in flight
         };
         if matches!(seg.state, SegmentState::Done { .. }) {
             return; // duplicate (e.g. recovery overlap)
         }
-        seg.state = SegmentState::Done { offset, len, crc };
+        self.state
+            .set_segment_state(r, SegmentState::Done { offset, len, crc });
         if let Some(record) = self.state.job_mut(job) {
             // The writer that took this write started from an empty file:
             // the discard it was asked for is done.
@@ -7323,10 +7333,12 @@ impl Owner {
         };
 
         // Release the lease back to pending.
-        if let Some(seg) = self.state.segment_mut(r) {
-            if matches!(seg.state, SegmentState::Leased { .. }) {
-                seg.state = SegmentState::Pending;
-            }
+        if self
+            .state
+            .segment(r)
+            .is_some_and(|seg| matches!(seg.state, SegmentState::Leased { .. }))
+        {
+            self.state.set_segment_state(r, SegmentState::Pending);
         }
 
         match verdict {
@@ -7340,13 +7352,13 @@ impl Owner {
     }
 
     fn fail_segment(&mut self, r: SegRef) {
-        let Some(seg) = self.state.segment_mut(r) else {
+        let Some(seg) = self.state.segment(r) else {
             return;
         };
         if matches!(seg.state, SegmentState::Done { .. } | SegmentState::Failed) {
             return;
         }
-        seg.state = SegmentState::Failed;
+        self.state.set_segment_state(r, SegmentState::Failed);
         self.attempts.remove(&r);
         if let Some(j) = self.state.job_mut(r.job) {
             recompute_job_totals(j);
@@ -7718,11 +7730,9 @@ impl Owner {
         }
         j.status = JobStatus::Held;
         for f in &mut j.files {
-            for s in &mut f.segments {
-                if matches!(s.state, SegmentState::Leased { .. }) {
-                    s.state = SegmentState::Pending;
-                }
-            }
+            f.segments.update_states(|s| {
+                matches!(s.state, SegmentState::Leased { .. }).then_some(SegmentState::Pending)
+            });
         }
         for f in &j.files {
             if let Some(w) = self.writers.get(&f.id) {

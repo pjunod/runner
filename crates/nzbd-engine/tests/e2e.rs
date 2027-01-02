@@ -138,7 +138,8 @@ fn transfer_job(id: u32, name: &str, status: JobStatus) -> Job {
                 number: 1,
                 size: 100,
                 state: SegmentState::Pending,
-            }],
+            }]
+            .into(),
             crc32: None,
             finalized: false,
         }],
@@ -168,7 +169,8 @@ fn delayed_par_job(id: u32) -> Job {
                 number: 1,
                 size,
                 state: SegmentState::Pending,
-            }],
+            }]
+            .into(),
             crc32: None,
             finalized: false,
         })
@@ -641,7 +643,7 @@ async fn cluster_commands_normalize_delegate_retain_and_fence_jobs() {
     assert_eq!(applied, HashMap::from([(ServerId(1), 1), (ServerId(2), 2)]));
 
     let mut imported = transfer_job(40, "imported", JobStatus::Downloading);
-    imported.files[0].segments[0].state = SegmentState::Leased {
+    imported.files[0].segments.make_mut()[0].state = SegmentState::Leased {
         server: ServerId(1),
     };
     engine.import_ready(imported, false, false).await.unwrap();
@@ -2355,7 +2357,7 @@ async fn legacy_coverage_hold_recovers_without_repeating_valid_articles() {
         let file = job.files[0].id;
         job.params
             .push((format!("*File:size:{}", file.0), "10".into()));
-        job.files[0].segments[0].state = SegmentState::Done {
+        job.files[0].segments.make_mut()[0].state = SegmentState::Done {
             offset: 0,
             len: 5,
             crc: crc32fast::hash(b"hello"),

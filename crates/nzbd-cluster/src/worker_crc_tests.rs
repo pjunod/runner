@@ -215,7 +215,8 @@ async fn pending_worker_crc_accepts_real_renewal_and_refuses_expired_or_replaced
                     number: 1,
                     size: bytes.len() as u32,
                     state: SegmentState::Pending,
-                }],
+                }]
+                .into(),
                 crc32: None,
                 finalized: false,
             }],
