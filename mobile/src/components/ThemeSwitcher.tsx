@@ -5,6 +5,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { APP_VERSION } from '../app-version';
 import {
   LAYOUT_OPTIONS,
+  marqueeTarget,
   PALETTE_OPTIONS,
   useDisplayPreferences,
   useTheme,
@@ -20,10 +21,41 @@ const APPEARANCE_OPTIONS: ReadonlyArray<{ id: ThemePreference; name: string }> =
   { id: 'dark', name: 'Dark' },
 ];
 
-export function ThemeSwitcher({ compact = false }: { compact?: boolean }) {
-  const theme = useTheme();
-  const styles = useMemo(() => makeStyles(theme), [theme]);
+export function ThemeSwitcher() {
   const [open, setOpen] = useState(false);
+  return (
+    <>
+      <DisplayTrigger onPress={() => setOpen(true)} />
+      <DisplaySheet open={open} onClose={() => setOpen(false)} />
+    </>
+  );
+}
+
+export function DisplayTrigger({ compact = false, onPress }: { compact?: boolean; onPress: () => void }) {
+  const theme = useTheme();
+  const { layout } = useDisplayPreferences();
+  const marquee = layout === 'marquee';
+  const styles = useMemo(() => makeStyles(theme, marquee), [theme, marquee]);
+  return (
+    <Pressable
+      accessibilityLabel="Display settings"
+      accessibilityRole="button"
+      onPress={onPress}
+      style={({ pressed }) => [
+        styles.trigger,
+        compact && styles.triggerCompact,
+        styles.target,
+        pressed && styles.pressed,
+      ]}
+    >
+      <View style={styles.swatch} />
+      <Text style={[styles.triggerLabel, compact && styles.triggerLabelCompact]}>Display</Text>
+    </Pressable>
+  );
+}
+
+export function DisplaySheet({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const theme = useTheme();
   const {
     preference,
     layout,
@@ -32,83 +64,74 @@ export function ThemeSwitcher({ compact = false }: { compact?: boolean }) {
     setLayout,
     setPalette,
   } = useDisplayPreferences();
+  const marquee = layout === 'marquee';
+  const styles = useMemo(() => makeStyles(theme, marquee), [theme, marquee]);
+
+  const subtitle = (
+    <Text style={styles.subtitle}>Layout, color scheme, and appearance are independent.</Text>
+  );
 
   return (
-    <>
-      <Pressable
-        accessibilityLabel="Display settings"
-        accessibilityRole="button"
-        onPress={() => setOpen(true)}
-        style={({ pressed }) => [
-          styles.trigger,
-          compact && styles.triggerCompact,
-          pressed && styles.pressed,
-        ]}
-      >
-        <View style={styles.swatch} />
-        <Text style={[styles.triggerLabel, compact && styles.triggerLabelCompact]}>Display</Text>
-      </Pressable>
-
-      <Modal animationType="fade" onRequestClose={() => setOpen(false)} transparent visible={open}>
-        <View style={styles.modal}>
-          <Pressable accessibilityLabel="Close display settings" accessibilityRole="button" onPress={() => setOpen(false)} style={StyleSheet.absoluteFill} />
-          <SafeAreaView edges={['bottom', 'left', 'right']} style={styles.sheet}>
-            <View style={styles.sheetHeader}>
-              <View>
-                <Text style={styles.title}>Display</Text>
-                <Text style={styles.subtitle}>Layout, color scheme, and appearance are independent.</Text>
-              </View>
-              <Pressable accessibilityRole="button" onPress={() => setOpen(false)} style={styles.doneButton}>
-                <Text style={styles.done}>Done</Text>
-              </Pressable>
+    <Modal animationType="fade" onRequestClose={onClose} transparent visible={open}>
+      <View style={styles.modal}>
+        <Pressable accessibilityLabel="Close display settings" accessibilityRole="button" onPress={onClose} style={StyleSheet.absoluteFill} />
+        <SafeAreaView edges={['bottom', 'left', 'right']} style={styles.sheet}>
+          <View style={styles.sheetHeader}>
+            <View style={marquee && styles.headingText}>
+              <Text style={styles.title}>Display</Text>
+              {!marquee && subtitle}
             </View>
+            <Pressable accessibilityRole="button" onPress={onClose} style={[styles.doneButton, styles.target]}>
+              <Text style={styles.done}>Done</Text>
+            </Pressable>
+          </View>
 
-            <ScrollView contentContainerStyle={styles.sheetContent} showsVerticalScrollIndicator={false} style={styles.sheetScroll}>
-              <ChoiceSection title="Layout" hint="Classic is the original native interface.">
-                {LAYOUT_OPTIONS.map((option) => (
-                  <Choice
-                    key={option.id}
-                    label={option.name}
-                    onPress={() => setLayout(option.id)}
-                    selected={layout === option.id}
-                    styles={styles}
-                  />
-                ))}
-              </ChoiceSection>
+          <ScrollView contentContainerStyle={styles.sheetContent} showsVerticalScrollIndicator={false} style={styles.sheetScroll}>
+            {marquee && subtitle}
+            <ChoiceSection title="Layout" hint="Classic is the original native interface.">
+              {LAYOUT_OPTIONS.map((option) => (
+                <Choice
+                  key={option.id}
+                  label={option.name}
+                  onPress={() => setLayout(option.id)}
+                  selected={layout === option.id}
+                  styles={styles}
+                />
+              ))}
+            </ChoiceSection>
 
-              <ChoiceSection title="Color scheme" hint="Void, VHS, Panoptic, Redline, Burnt Pumpkin, and Copper are midnight-only.">
-                {PALETTE_OPTIONS.map((option) => (
-                  <Choice
-                    key={option.id}
-                    label={option.name}
-                    onPress={() => setPalette(option.id)}
-                    selected={palette === option.id}
-                    styles={styles}
-                  />
-                ))}
-              </ChoiceSection>
+            <ChoiceSection title="Color scheme" hint="Void, VHS, Panoptic, Redline, Burnt Pumpkin, and Copper are midnight-only.">
+              {PALETTE_OPTIONS.map((option) => (
+                <Choice
+                  key={option.id}
+                  label={option.name}
+                  onPress={() => setPalette(option.id)}
+                  selected={palette === option.id}
+                  styles={styles}
+                />
+              ))}
+            </ChoiceSection>
 
-              <ChoiceSection title="Appearance" hint="Auto follows this device and falls back to dark.">
-                {APPEARANCE_OPTIONS.map((option) => (
-                  <Choice
-                    key={option.id}
-                    label={option.name}
-                    onPress={() => setPreference(option.id)}
-                    selected={preference === option.id}
-                    styles={styles}
-                  />
-                ))}
-              </ChoiceSection>
+            <ChoiceSection title="Appearance" hint="Auto follows this device and falls back to dark.">
+              {APPEARANCE_OPTIONS.map((option) => (
+                <Choice
+                  key={option.id}
+                  label={option.name}
+                  onPress={() => setPreference(option.id)}
+                  selected={preference === option.id}
+                  styles={styles}
+                />
+              ))}
+            </ChoiceSection>
 
-              <View accessibilityLabel={`App version ${APP_VERSION}`} style={styles.appInfo}>
-                <Text style={styles.appInfoName}>Noirr Runner</Text>
-                <Text style={styles.appInfoVersion}>Version {APP_VERSION}</Text>
-              </View>
-            </ScrollView>
-          </SafeAreaView>
-        </View>
-      </Modal>
-    </>
+            <View accessibilityLabel={`App version ${APP_VERSION}`} style={styles.appInfo}>
+              <Text style={styles.appInfoName}>Noirr Runner</Text>
+              <Text style={styles.appInfoVersion}>Version {APP_VERSION}</Text>
+            </View>
+          </ScrollView>
+        </SafeAreaView>
+      </View>
+    </Modal>
   );
 }
 
@@ -150,6 +173,7 @@ function Choice({
       onPress={onPress}
       style={({ pressed }) => [
         styles.option,
+        styles.target,
         selected && styles.optionSelected,
         pressed && styles.pressed,
       ]}
@@ -159,8 +183,10 @@ function Choice({
   );
 }
 
-const makeStyles = (theme: Theme) =>
+const makeStyles = (theme: Theme, marquee = false) =>
   StyleSheet.create({
+    target: marquee ? marqueeTarget : {},
+    headingText: { flex: 1 },
     trigger: {
       minHeight: 38,
       paddingHorizontal: 11,

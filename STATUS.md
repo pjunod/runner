@@ -254,6 +254,18 @@ so records already inflated correct themselves. Their false bytes stay in the
 usage totals, and the real download is charged as it arrives. A moving disk
 check still counts as activity, so a long one keeps its download slot.
 
+## Runner mobile — Marquee touch targets — 2026-12-29
+
+Display choices measured 36 pt high on iOS and 36 dp on Android, below the
+touch minimum. Measured again on a simulator and an emulator after the change,
+both pass. No physical phone was used.
+
+With the Marquee layout active, the picker, shared action buttons,
+priority chips and tabs reserve at least 48 by 48 logical units. Sheet titles
+wrap beside Done and Close, and the Add form can scroll on short screens.
+The regression opens Display and switches layouts with the Marquee palette
+active to check that each layout gets its own sizing.
+
 ## Rename journals of finished downloads are removed — 2026-12-28 (no version bump)
 
 Each owned rename journals its source's whole manifest, and nothing ever removed

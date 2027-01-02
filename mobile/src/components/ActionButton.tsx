@@ -1,6 +1,6 @@
 import { ActivityIndicator, Pressable, StyleSheet, Text, ViewStyle } from 'react-native';
 
-import { Theme, useLayout, useTheme } from '../theme';
+import { marqueeTarget, Theme, useLayout, useTheme } from '../theme';
 
 interface Props {
   label: string;
@@ -26,8 +26,9 @@ export function ActionButton({
   const theme = useTheme();
   const styles = makeStyles(theme);
   // Marquee: a screen's primary action is a full-width accent button
-  // (contract §6, phone-detail). Compact header buttons keep their size.
-  const marqueePrimary = useLayout() === 'marquee' && variant === 'primary' && !compact;
+  // (contract §6, phone-detail). Compact buttons keep their intrinsic width.
+  const marquee = useLayout() === 'marquee';
+  const marqueePrimary = marquee && variant === 'primary' && !compact;
   return (
     <Pressable
       accessibilityRole="button"
@@ -42,6 +43,7 @@ export function ActionButton({
         pressed && styles.pressed,
         (disabled || loading) && styles.disabled,
         style,
+        marquee && marqueeTarget,
       ]}
     >
       {loading ? (
@@ -79,7 +81,7 @@ const makeStyles = (theme: Theme) =>
     dangerLabel: { color: theme.danger },
     ghostLabel: { color: theme.accent },
     latchedLabel: { color: theme.warning },
-    marqueePrimary: { alignSelf: 'stretch', minHeight: 48, borderRadius: 8 },
+    marqueePrimary: { alignSelf: 'stretch', borderRadius: 8 },
     marqueePrimaryLabel: { fontSize: 16, fontWeight: '600' },
     pressed: { opacity: 0.72 },
     disabled: { opacity: 0.45 },

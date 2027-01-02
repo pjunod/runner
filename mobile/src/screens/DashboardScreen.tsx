@@ -1,6 +1,6 @@
 import * as DocumentPicker from 'expo-document-picker';
 import { File } from 'expo-file-system';
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   Alert,
   Modal,
@@ -43,11 +43,11 @@ import { FailureKeepControl } from '../components/FailureKeepControl';
 import { DeliveryLifecyclePanel } from '../components/DeliveryLifecyclePanel';
 import { deliveryReference } from '../deliveryTiming';
 import { ActionButton } from '../components/ActionButton';
-import { ThemeSwitcher } from '../components/ThemeSwitcher';
+import { DisplaySheet, DisplayTrigger } from '../components/ThemeSwitcher';
 import { useNzbd } from '../hooks/useNzbd';
 import { QueueSectionKey, sectionQueueJobs, sectionTotals, isPostProcessingSection } from '../queueSections';
 import { DOWNLOAD_PRIORITIES, downloadPriorityLabel } from '../priority';
-import { Theme, useDisplayPreferences, useLayout, useTheme } from '../theme';
+import { marqueeTarget, Theme, useDisplayPreferences, useLayout, useTheme } from '../theme';
 import { STATUS_VOCABULARY, jobStatusKind, statusKindColor } from '../statusVocabulary';
 import { useCollapsedSections } from '../storage/queuePreferences';
 import { SeedPolicyEditor } from '../components/SeedPolicyEditor';
@@ -78,6 +78,7 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
   const { width } = useWindowDimensions();
   const wide = width >= 820;
   const [addOpen, setAddOpen] = useState(false);
+  const [displayOpen, setDisplayOpen] = useState(false);
   const [expanded, setExpanded] = useState<number | null>(null);
   const [seedEditor, setSeedEditor] = useState<number | null>(null);
   const [seedExplanation, setSeedExplanation] = useState<string | null>(null);
@@ -248,15 +249,11 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
     </View>
   );
 
-  return (
-    <SafeAreaView style={styles.safe} edges={['top', 'left', 'right']}>
-      {seedJob ? <SeedPolicyEditor key={seedJob.id} job={seedJob} busy={busyKey !== null}
-        explanation={seedExplanation} onClose={() => { setSeedEditor(null); setSeedExplanation(null); }} onSave={async (body) => {
-          await setSeedPolicy(seedJob.id, body);
-          if (activeConfig.current !== config) return;
-          setNotice('Seeding policy saved. Stopped torrents stay stopped until you start them.');
-          setSeedEditor(null);
-        }} /> : null}
+  // Wrapped actions and volume rows can fill even a portrait phone. Keep
+  // only navigation fixed and let the queue own all vertical scrolling.
+  const scrollHeader = marquee && activeSection === 'queue';
+  const header = (
+    <>
       <View style={[styles.header, layout === 'theater' && styles.headerTheater]}>
         <View style={styles.brandRow}>
           <View style={styles.brandMark}>
@@ -278,7 +275,7 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
           </View>
         </View>
         <View style={styles.headerActions}>
-          <ThemeSwitcher compact />
+          <DisplayTrigger compact onPress={() => setDisplayOpen(true)} />
           {activeSection === 'queue' ? (
             QUEUE_LANES.map(({ lane, name }) => {
               const paused = !!status && lanePaused(status, lane);
@@ -300,7 +297,39 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
           <ActionButton compact label="Server" onPress={onEditConnection} variant="ghost" />
         </View>
       </View>
-
+    </>
+  );
+  // A refresh can clear an action error before someone at the bottom of the
+  // queue could scroll back. Show feedback outside the moving job list.
+  // Use one fixed action row even if both messages arrive at once. The
+  // platform dialog can show the entire job name and error at any text size.
+  const feedback = !(error || notice) ? null : marquee ? (
+    <View style={[error ? styles.errorBanner : styles.notice, styles.feedbackBar]}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel="View full messages"
+        accessibilityHint={[error, notice].filter(Boolean).join('\n')}
+        onPress={() => Alert.alert('Messages', [error, notice].filter(Boolean).join('\n\n'))}
+        style={styles.messageButton}
+      >
+        <Text accessibilityLiveRegion="polite" numberOfLines={1} style={error ? styles.retryText : styles.noticeText}>
+          ⓘ {error || notice}
+        </Text>
+      </Pressable>
+      {error ? (
+        <Pressable accessibilityRole="button" style={styles.retryTarget} onPress={() => void refresh()}>
+          <Text numberOfLines={1} style={styles.retryText}>Retry</Text>
+        </Pressable>
+      ) : null}
+      {notice ? (
+        <Pressable accessibilityRole="button" accessibilityLabel="Dismiss message"
+          onPress={() => setNotice(null)} style={styles.retryTarget}>
+          <Text style={styles.noticeText}>×</Text>
+        </Pressable>
+      ) : null}
+    </View>
+  ) : (
+    <>
       {error ? (
         <View style={styles.errorBanner}>
           <Text accessibilityLiveRegion="polite" style={styles.errorText}>
@@ -323,19 +352,36 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
           </Text>
         </Pressable>
       ) : null}
-      {activeSection === 'queue' && status ? <GuardBanner status={status} styles={styles} /> : null}
+    </>
+  );
+  const guard = activeSection === 'queue' && status ? <GuardBanner status={status} styles={styles} /> : null;
+  const overview = activeSection === 'queue' && status ? (
+    <View style={styles.overviewDock}>
+      <Overview status={status} storageIo={storageIo ?? noStorageIo} styles={styles} wide={wide} />
+    </View>
+  ) : null;
+  const contentStyle = wide ? [styles.content, styles.contentWide] : styles.content;
+  const QueueContent = marquee ? View : Fragment;
+  const contentProps = marquee ? { style: contentStyle } : {};
 
+  return (
+    <SafeAreaView style={styles.safe} edges={['top', 'left', 'right']}>
+      {seedJob ? <SeedPolicyEditor key={seedJob.id} job={seedJob} busy={busyKey !== null}
+        explanation={seedExplanation} onClose={() => { setSeedEditor(null); setSeedExplanation(null); }} onSave={async (body) => {
+          await setSeedPolicy(seedJob.id, body);
+          if (activeConfig.current !== config) return;
+          setNotice('Seeding policy saved. Stopped torrents stay stopped until you start them.');
+          setSeedEditor(null);
+        }} /> : null}
+      {!scrollHeader && header}
+      {feedback}
+      {!scrollHeader && guard}
       {!bottomTabs ? sectionTabs : null}
-
-      {activeSection === 'queue' && status ? (
-        <View style={styles.overviewDock}>
-          <Overview status={status} storageIo={storageIo ?? noStorageIo} styles={styles} wide={wide} />
-        </View>
-      ) : null}
+      {!scrollHeader && overview}
 
       {activeSection === 'queue' ? (
         <ScrollView
-          contentContainerStyle={[styles.content, wide && styles.contentWide]}
+          contentContainerStyle={marquee ? undefined : contentStyle}
           refreshControl={
             <RefreshControl
               onRefresh={() => void refresh()}
@@ -345,91 +391,96 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
           }
           style={styles.queueScroll}
         >
-          <View style={[styles.dashboard, wide && styles.dashboardWide]}>
-            <View style={styles.queueColumn}>
-              <View style={styles.sectionHeading}>
-                <View>
-                  <Text style={styles.eyebrow}>QUEUE</Text>
-                  <Text style={styles.sectionTitle}>
-                    {jobs.length === 1 ? '1 job' : `${jobs.length} jobs`}
+          {marquee && header}
+          {marquee && guard}
+          {marquee && overview}
+          <QueueContent {...contentProps}>
+            <View style={[styles.dashboard, wide && styles.dashboardWide]}>
+              <View style={styles.queueColumn}>
+                <View style={styles.sectionHeading}>
+                  <View>
+                    <Text style={styles.eyebrow}>QUEUE</Text>
+                    <Text style={styles.sectionTitle}>
+                      {jobs.length === 1 ? '1 job' : `${jobs.length} jobs`}
+                    </Text>
+                  </View>
+                  <Text style={styles.updated}>
+                    {lastUpdated ? `updated ${formatAge(lastUpdated)}` : 'connecting…'}
                   </Text>
                 </View>
-                <Text style={styles.updated}>
-                  {lastUpdated ? `updated ${formatAge(lastUpdated)}` : 'connecting…'}
-                </Text>
+
+                {jobs.length === 0 ? (
+                  <View style={styles.empty}>
+                    <Text style={styles.emptyTitle}>{snapshot ? 'Queue is empty' : 'Loading queue'}</Text>
+                    <Text style={styles.emptyText}>
+                      {snapshot
+                        ? 'Pick an NZB or torrent, or paste a magnet link, to start a download.'
+                        : 'Waiting for the first snapshot from Runner.'}
+                    </Text>
+                    {snapshot ? (
+                      <ActionButton label="Add a download" onPress={() => setAddOpen(true)} variant="primary" />
+                    ) : null}
+                  </View>
+                ) : (
+                  <View style={styles.jobList}>
+                    {jobSections.map(({ definition, jobs: sectionJobs }) => {
+                      const tone = queueSectionTone(definition.key, theme);
+                      const hidden = collapsed.includes(definition.key);
+                      const totals = sectionTotals(sectionJobs);
+                      const summary = definition.key === 'seeding'
+                        ? `↑ ${formatBytes(totals.uploadRate, '/s')} · ${formatBytes(totals.uploaded)} uploaded`
+                        : definition.collapsible ? `${formatBytes(totals.size)}${definition.key === 'completed' ? ' · files kept' : ''}` : '';
+                      return (
+                        <View key={definition.key} style={styles.queueGroup}>
+                          <Pressable accessibilityRole={definition.collapsible ? 'button' : 'header'}
+                            accessibilityLabel={`${definition.label}, ${sectionJobs.length} jobs${summary ? ', ' + summary : ''}`}
+                            accessibilityState={definition.collapsible ? { expanded: !hidden } : undefined}
+                            onPress={definition.collapsible ? () => toggleCollapsed(definition.key) : undefined}
+                            style={[styles.queueGroupHeading, definition.collapsible && (marquee ? marqueeTarget : { minHeight: 44 })]}>
+                            {definition.collapsible ? <Text style={styles.queueGroupTitle}>{hidden ? '▸' : '▾'}</Text> : null}
+                            <View style={[styles.queueGroupAccent, { backgroundColor: tone.accent }]} />
+                            <Text style={styles.queueGroupTitle}>{definition.label}</Text>
+                            <Text style={styles.queueGroupCount}>{sectionJobs.length}</Text>
+                            {summary ? <Text style={styles.metaText}>{summary}</Text> : null}
+                          </Pressable>
+                          {!hidden ? <View style={styles.queueGroupJobs}>
+                            {sectionJobs.map(({ job, index }) => (
+                              <JobCard
+                                client={lifecycleClient}
+                                busy={busyKey !== null}
+                                expanded={expanded === job.id}
+                                index={index}
+                                job={job}
+                                key={job.id}
+                                movable={definition.ordered && torrentDisplayPhase(job) !== 'failed'}
+                                onAction={(action) => void mutateJob(job, action)}
+                                onDelete={() => confirmDelete(job)}
+                                onSeedOptions={() => { setSeedExplanation(null); setSeedEditor(job.id); }}
+                                onPriorityChange={(priority) => void mutatePriority(job, priority)}
+                                onToggle={() => setExpanded(expanded === job.id ? null : job.id)}
+                                sectionKey={definition.key}
+                                sectionLabel={definition.label}
+                                styles={styles}
+                                tone={tone}
+                                total={jobs.length}
+                              />
+                            ))}
+                          </View> : null}
+                        </View>
+                      );
+                    })}
+                  </View>
+                )}
               </View>
 
-              {jobs.length === 0 ? (
-                <View style={styles.empty}>
-                  <Text style={styles.emptyTitle}>{snapshot ? 'Queue is empty' : 'Loading queue'}</Text>
-                  <Text style={styles.emptyText}>
-                    {snapshot
-                      ? 'Pick an NZB or torrent, or paste a magnet link, to start a download.'
-                      : 'Waiting for the first snapshot from Runner.'}
-                  </Text>
-                  {snapshot ? (
-                    <ActionButton label="Add a download" onPress={() => setAddOpen(true)} variant="primary" />
-                  ) : null}
+              {wide && status ? (
+                <View style={styles.sidebar}>
+                  <ServerList status={status} styles={styles} />
                 </View>
-              ) : (
-                <View style={styles.jobList}>
-                  {jobSections.map(({ definition, jobs: sectionJobs }) => {
-                    const tone = queueSectionTone(definition.key, theme);
-                    const hidden = collapsed.includes(definition.key);
-                    const totals = sectionTotals(sectionJobs);
-                    const summary = definition.key === 'seeding'
-                      ? `↑ ${formatBytes(totals.uploadRate, '/s')} · ${formatBytes(totals.uploaded)} uploaded`
-                      : definition.collapsible ? `${formatBytes(totals.size)}${definition.key === 'completed' ? ' · files kept' : ''}` : '';
-                    return (
-                      <View key={definition.key} style={styles.queueGroup}>
-                        <Pressable accessibilityRole={definition.collapsible ? 'button' : 'header'}
-                          accessibilityLabel={`${definition.label}, ${sectionJobs.length} jobs${summary ? ', ' + summary : ''}`}
-                          accessibilityState={definition.collapsible ? { expanded: !hidden } : undefined}
-                          onPress={definition.collapsible ? () => toggleCollapsed(definition.key) : undefined}
-                          style={[styles.queueGroupHeading, definition.collapsible && { minHeight: 44 }]}>
-                          {definition.collapsible ? <Text style={styles.queueGroupTitle}>{hidden ? '▸' : '▾'}</Text> : null}
-                          <View style={[styles.queueGroupAccent, { backgroundColor: tone.accent }]} />
-                          <Text style={styles.queueGroupTitle}>{definition.label}</Text>
-                          <Text style={styles.queueGroupCount}>{sectionJobs.length}</Text>
-                          {summary ? <Text style={styles.metaText}>{summary}</Text> : null}
-                        </Pressable>
-                        {!hidden ? <View style={styles.queueGroupJobs}>
-                          {sectionJobs.map(({ job, index }) => (
-                            <JobCard
-                              client={lifecycleClient}
-                              busy={busyKey !== null}
-                              expanded={expanded === job.id}
-                              index={index}
-                              job={job}
-                              key={job.id}
-                              movable={definition.ordered && torrentDisplayPhase(job) !== 'failed'}
-                              onAction={(action) => void mutateJob(job, action)}
-                              onDelete={() => confirmDelete(job)}
-                              onSeedOptions={() => { setSeedExplanation(null); setSeedEditor(job.id); }}
-                              onPriorityChange={(priority) => void mutatePriority(job, priority)}
-                              onToggle={() => setExpanded(expanded === job.id ? null : job.id)}
-                              sectionKey={definition.key}
-                              sectionLabel={definition.label}
-                              styles={styles}
-                              tone={tone}
-                              total={jobs.length}
-                            />
-                          ))}
-                        </View> : null}
-                      </View>
-                    );
-                  })}
-                </View>
-              )}
+              ) : null}
             </View>
-
-            {wide && status ? (
-              <View style={styles.sidebar}>
-                <ServerList status={status} styles={styles} />
-              </View>
-            ) : null}
-          </View>
-          {!wide && status ? <ServerList status={status} styles={styles} /> : null}
+            {!wide && status ? <ServerList status={status} styles={styles} /> : null}
+          </QueueContent>
         </ScrollView>
       ) : activeSection === 'history' ? (
         <HistoryView config={config} />
@@ -443,6 +494,7 @@ export function DashboardScreen({ config, onEditConnection }: Props) {
         </SafeAreaView>
       ) : null}
 
+      <DisplaySheet open={displayOpen} onClose={() => setDisplayOpen(false)} />
       <AddNzbModal
         busy={busyKey === 'add'}
         onClose={() => setAddOpen(false)}
@@ -1144,115 +1196,126 @@ function AddNzbModal({
     }
   };
 
+  // Keep Close visible while taller priority rows and the submit button scroll.
+  const marquee = useLayout() === 'marquee';
+  const Form = marquee ? ScrollView : Fragment;
+  const formProps = marquee ? {
+    style: styles.modalScroll,
+    contentContainerStyle: styles.modalContent,
+    keyboardShouldPersistTaps: 'handled' as const,
+  } : {};
+
   return (
     <Modal animationType="slide" onRequestClose={onClose} transparent visible={open}>
       <View style={styles.modalBackdrop}>
         <SafeAreaView style={styles.modalCard} edges={['bottom']}>
           <View style={styles.modalHandle} />
           <View style={styles.modalHeading}>
-            <View>
+            <View style={marquee && styles.modalHeadingText}>
               <Text style={styles.eyebrow}>NEW DOWNLOAD</Text>
               <Text style={styles.modalTitle}>Add a download</Text>
             </View>
             <ActionButton compact disabled={busy} label="Close" onPress={onClose} variant="ghost" />
           </View>
 
-          <Pressable
-            accessibilityRole="button"
-            disabled={busy}
-            onPress={() => void pick()}
-            style={styles.filePicker}
-          >
-            <Text style={styles.filePickerTitle}>{asset ? asset.name : 'Choose NZB or torrent file'}</Text>
-            <Text style={styles.filePickerMeta}>
-              {asset
-                ? asset.size
-                  ? formatBytes(asset.size)
-                  : 'Ready to upload'
-                : 'iCloud Drive, On My iPhone/iPad, or an Android document provider'}
-            </Text>
-          </Pressable>
-
-          <Text style={styles.inputLabel}>Magnet or torrent URL</Text>
-          <TextInput
-            autoCapitalize="none"
-            autoCorrect={false}
-            editable={!busy}
-            multiline
-            onChangeText={(value) => {
-              setTorrentSource(value);
-              if (value.trim()) setAsset(null);
-            }}
-            placeholder="magnet:?xt=urn:btih:… or https://…/file.torrent"
-            placeholderTextColor={theme.textMuted}
-            style={styles.input}
-            value={torrentSource}
-          />
-
-          <Text style={styles.inputLabel}>Display name</Text>
-          <TextInput
-            editable={!busy}
-            onChangeText={setName}
-            placeholder="Taken from the NZB filename"
-            placeholderTextColor={theme.textMuted}
-            style={styles.input}
-            value={name}
-          />
-          <Text style={styles.inputLabel}>Category</Text>
-          <TextInput
-            autoCapitalize="none"
-            editable={!busy}
-            onChangeText={setCategory}
-            placeholder="movies, tv, music…"
-            placeholderTextColor={theme.textMuted}
-            style={styles.input}
-            value={category}
-          />
-
-          <Text style={styles.inputLabel}>Priority</Text>
-          <View style={styles.priorityRow}>
-            {DOWNLOAD_PRIORITIES.map(({ value, label }) => (
-              <PriorityChip
-                busy={busy}
-                key={value}
-                label={label}
-                onPress={() => setPriority(value)}
-                selected={priority === value}
-                styles={styles}
-              />
-            ))}
-          </View>
-          {priority >= 900 ? (
-            <Text style={styles.priorityHint}>Force can download through queue pauses and quota holds.</Text>
-          ) : null}
-
-          <View style={styles.switchRow}>
-            <View style={styles.switchText}>
-              <Text style={styles.switchTitle}>Add paused</Text>
-              <Text style={styles.switchHint}>The job waits until you resume it.</Text>
-            </View>
-            <Switch
+          <Form {...formProps}>
+            <Pressable
+              accessibilityRole="button"
               disabled={busy}
-              onValueChange={setPaused}
-              trackColor={{ false: theme.border, true: theme.accent }}
-              value={paused}
-            />
-          </View>
-
-          {error ? (
-            <View style={styles.modalError}>
-              <Text accessibilityLiveRegion="polite" style={styles.errorText}>
-                {error}
+              onPress={() => void pick()}
+              style={styles.filePicker}
+            >
+              <Text style={styles.filePickerTitle}>{asset ? asset.name : 'Choose NZB or torrent file'}</Text>
+              <Text style={styles.filePickerMeta}>
+                {asset
+                  ? asset.size
+                    ? formatBytes(asset.size)
+                    : 'Ready to upload'
+                  : 'iCloud Drive, On My iPhone/iPad, or an Android document provider'}
               </Text>
+            </Pressable>
+
+            <Text style={styles.inputLabel}>Magnet or torrent URL</Text>
+            <TextInput
+              autoCapitalize="none"
+              autoCorrect={false}
+              editable={!busy}
+              multiline
+              onChangeText={(value) => {
+                setTorrentSource(value);
+                if (value.trim()) setAsset(null);
+              }}
+              placeholder="magnet:?xt=urn:btih:… or https://…/file.torrent"
+              placeholderTextColor={theme.textMuted}
+              style={styles.input}
+              value={torrentSource}
+            />
+
+            <Text style={styles.inputLabel}>Display name</Text>
+            <TextInput
+              editable={!busy}
+              onChangeText={setName}
+              placeholder="Taken from the NZB filename"
+              placeholderTextColor={theme.textMuted}
+              style={styles.input}
+              value={name}
+            />
+            <Text style={styles.inputLabel}>Category</Text>
+            <TextInput
+              autoCapitalize="none"
+              editable={!busy}
+              onChangeText={setCategory}
+              placeholder="movies, tv, music…"
+              placeholderTextColor={theme.textMuted}
+              style={styles.input}
+              value={category}
+            />
+
+            <Text style={styles.inputLabel}>Priority</Text>
+            <View style={styles.priorityRow}>
+              {DOWNLOAD_PRIORITIES.map(({ value, label }) => (
+                <PriorityChip
+                  busy={busy}
+                  key={value}
+                  label={label}
+                  onPress={() => setPriority(value)}
+                  selected={priority === value}
+                  styles={styles}
+                />
+              ))}
             </View>
-          ) : null}
-          <ActionButton
-            disabled={!asset && !torrentSource.trim()}
-            label="Add to queue"
-            loading={busy}
-            onPress={() => void submit()}
-            variant="primary"
-          />
+            {priority >= 900 ? (
+              <Text style={styles.priorityHint}>Force can download through queue pauses and quota holds.</Text>
+            ) : null}
+
+            <View style={styles.switchRow}>
+              <View style={styles.switchText}>
+                <Text style={styles.switchTitle}>Add paused</Text>
+                <Text style={styles.switchHint}>The job waits until you resume it.</Text>
+              </View>
+              <Switch
+                disabled={busy}
+                onValueChange={setPaused}
+                trackColor={{ false: theme.border, true: theme.accent }}
+                value={paused}
+              />
+            </View>
+
+            {error ? (
+              <View style={styles.modalError}>
+                <Text accessibilityLiveRegion="polite" style={styles.errorText}>
+                  {error}
+                </Text>
+              </View>
+            ) : null}
+            <ActionButton
+              disabled={!asset && !torrentSource.trim()}
+              label="Add to queue"
+              loading={busy}
+              onPress={() => void submit()}
+              variant="primary"
+            />
+          </Form>
         </SafeAreaView>
       </View>
     </Modal>
@@ -1272,13 +1335,14 @@ function PriorityChip({
   selected: boolean;
   styles: ReturnType<typeof makeStyles>;
 }) {
+  const marquee = useLayout() === 'marquee';
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityState={{ selected }}
       disabled={busy}
       onPress={onPress}
-      style={[styles.priorityChip, selected && styles.priorityChipSelected]}
+      style={[styles.priorityChip, marquee && marqueeTarget, selected && styles.priorityChipSelected]}
     >
       <Text style={[styles.priorityChipText, selected && styles.priorityChipTextSelected]}>
         {label}
@@ -1358,6 +1422,9 @@ export const makeStyles = (theme: Theme) =>
       maxWidth: '100%',
     },
     queuePausedText: { color: theme.warning, fontSize: 12, fontWeight: '700' },
+    feedbackBar: { flexDirection: 'row', height: 56, alignItems: 'center', paddingVertical: 0, paddingHorizontal: 12, gap: 6 },
+    messageButton: { ...marqueeTarget, flex: 1, justifyContent: 'center' },
+    retryTarget: { ...marqueeTarget, justifyContent: 'center', alignItems: 'center', maxWidth: '35%' },
     errorBanner: {
       paddingHorizontal: 18,
       paddingVertical: 10,
@@ -1433,7 +1500,7 @@ export const makeStyles = (theme: Theme) =>
       elevation: 8,
     },
     tabsMarqueeTop: { alignSelf: 'center', minWidth: 360, marginTop: 10, marginBottom: 6 },
-    tabMarquee: { flex: 1, minWidth: 0, minHeight: 48, borderRadius: 999 },
+    tabMarquee: { flex: 1, ...marqueeTarget, borderRadius: 999 },
     tabSelectedMarquee: { backgroundColor: theme.panelAlt },
     tabTextMarquee: { fontSize: 13, fontWeight: '500' },
     tabTextSelectedMarquee: { color: theme.accentText ?? theme.accent, fontWeight: '600' },
@@ -1744,6 +1811,9 @@ export const makeStyles = (theme: Theme) =>
       backgroundColor: theme.panel,
       gap: 12,
     },
+    modalScroll: { flexShrink: 1 },
+    modalContent: { gap: 12 },
+    modalHeadingText: { flex: 1 },
     modalHandle: { width: 38, height: 4, borderRadius: 2, backgroundColor: theme.border, alignSelf: 'center' },
     modalHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
     modalTitle: { color: theme.text, fontSize: 25, fontWeight: '800', letterSpacing: -0.4 },

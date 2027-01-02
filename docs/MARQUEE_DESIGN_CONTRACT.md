@@ -113,7 +113,7 @@ destination this table omits, it keeps it in its current position.
 | Web < 840 px | Bottom bar |
 | iPhone, Android phone | Bottom tab bar as a floating pill; the selected tab uses `raised` and `accent-text` |
 | iPad | Top tab pill that converts to a sidebar (`.sidebarAdaptable`) |
-| Android tablet | Navigation rail |
+| Android tablet | Navigation rail; by the viewer's choice an auto-hide rail or a top bar (Settings → Appearance → Navigation) |
 | Apple TV, Android TV | Top tab pill, centred, inside the safe area; Settings as a separate control at the trailing edge |
 
 ## 5. Shared components
@@ -123,9 +123,9 @@ destination this table omits, it keeps it in its current position.
   they sit under the metadata line. In the player they sit beside the title
   and show and hide with the controls. They never sit on unscrimmed video.
 - **Playback-method badge.** Direct Play (`ok`), Direct Stream (`info`) or
-  Transcode (`warn`), with an icon. Transcode names its reason. Android uses
-  the `info` icon and colour for Transcode and wraps the reason on narrow
-  screens.
+  Transcode (`info`, with the information icon), each with an icon. A
+  transcode is ordinary delivery, not a fault, and names its reason. Android
+  wraps the reason on narrow screens.
 - **Selection line.** One control under the primary actions showing the
   current audio, subtitle and version choice; activating it opens the picker.
 - **Status badge.** Icon plus label in the status colour, from the vocabulary
