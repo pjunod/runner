@@ -10498,3 +10498,33 @@ async fn download_only_worker_reports_failure_without_local_terminal_history() {
         assert!(owner.artifacts.terminal(82).unwrap().is_none());
     }
 }
+
+/// Finalizing runs on the owner loop and is retried until the writer is
+/// ready, so merging a very large file's article CRCs must be cheap. On nuc4
+/// an 83 GB file took 4.5 seconds per attempt and starved every other job.
+#[test]
+fn combining_a_very_large_files_crcs_does_not_stall_the_owner() {
+    const PIECE: u32 = 716_800;
+    let segments = (0..115_000u64)
+        .map(|n| (n * u64::from(PIECE), PIECE, n as u32))
+        .collect::<Vec<_>>();
+    let started = std::time::Instant::now();
+    let combined = combine_crcs(&segments);
+    let elapsed = started.elapsed();
+    assert!(combined.is_some());
+    // Unoptimized and on a loaded machine this stays far below the bound;
+    // building the operator per article does not.
+    assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+
+    let data = (0..=255u8).cycle().take(1_000).collect::<Vec<_>>();
+    let piece = |from: usize, to: usize| {
+        (
+            from as u64,
+            (to - from) as u32,
+            crc32fast::hash(&data[from..to]),
+        )
+    };
+    let uneven = [piece(0, 400), piece(400, 800), piece(800, 1_000)];
+    assert_eq!(combine_crcs(&uneven), Some(crc32fast::hash(&data)));
+    assert_eq!(combine_crcs(&[uneven[0], uneven[2]]), None, "a gap");
+}

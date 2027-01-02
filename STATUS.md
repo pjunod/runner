@@ -13,6 +13,21 @@ The number of regular downloads is unchanged, and a repair fetch no longer
 pushes a running torrent out of its slot. Pausing and quotas still stop
 recovery fetches.
 
+## A very large file no longer stalls Runner while it is finalized — 2027-01-01 (no version bump)
+
+On nuc4 an 83 GB file finished downloading just as Runner was replaced. After
+the restart Runner had to finalize it, which needs the file's CRC merged from
+its 115,000 articles. Each merge built the same 32x32 matrix again, 4.5 seconds
+in all, on the loop that serves every job. Finalizing is retried until the
+file's writer is ready, so the attempts ran back to back, the replies that
+would have made the writer ready hardly got a turn, and nothing downloaded for
+several minutes.
+
+The matrix depends only on the article length, so it is now kept until the
+length changes, which in most files is only at the last article. Merging
+118,000 CRCs took 1,498 ms before and 9 ms now on a Mac, with the same result.
+The PAR2 quick check merges its slice CRCs the same way.
+
 ## A large queue is held in memory once — 2027-01-01 (no version bump)
 
 The fix below limited waiting saves, but Runner still copied every article
