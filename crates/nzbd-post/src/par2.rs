@@ -9,7 +9,7 @@
 //! finalize time.
 
 use crate::{DownloadEvidence, FsContext, PostError, VerifyResult};
-use nzbd_yenc::crc32_combine;
+use nzbd_yenc::{crc32_combine, Crc32Combiner};
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -383,10 +383,11 @@ pub fn quick_check_file(f: &Par2File, slice_size: u64, disk_len: u64, whole_crc:
         return false;
     }
     let mut expected: Option<u32> = None;
+    let mut combiner = Crc32Combiner::new();
     for crc in &f.slice_crcs {
         expected = Some(match expected {
             None => *crc,
-            Some(prev) => crc32_combine(prev, *crc, slice_size),
+            Some(prev) => combiner.combine(prev, *crc, slice_size),
         });
     }
     let pad = n_slices * slice_size - f.length;
