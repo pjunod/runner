@@ -365,13 +365,24 @@ pub fn reconcile_progress(job: &mut Job, progress: &TransferProgress) -> Reconci
     let Some(torrent) = torrent_mut(job) else {
         return ReconcileOutcome::default();
     };
-    // Only verified bytes are a trusted restart checkpoint. Keep the durable
-    // checkpoint monotonic: an engine may report zero while rechecking a
-    // restored payload, and regressing here would charge those local bytes to
-    // download quota a second time as verification catches back up.
-    let downloaded = torrent
-        .downloaded_bytes
-        .max(progress.verified_bytes.min(torrent.selected_bytes));
+    // Only verified bytes are a trusted restart checkpoint. An engine reports
+    // zero while it rechecks a restored payload, and regressing to that would
+    // charge those local bytes to download quota a second time. So a sample
+    // only raises the checkpoint until the engine has finished checking. After
+    // that its count is the fact, and a higher checkpoint is wrong. A ready
+    // payload keeps its proof until missing-file recovery revokes readiness.
+    let authoritative = progress.verified_settled && torrent.ready_at_unix.is_none();
+    let checkpoint = |recorded: u64, verified: u64| {
+        if authoritative {
+            verified
+        } else {
+            recorded.max(verified)
+        }
+    };
+    let downloaded = checkpoint(
+        torrent.downloaded_bytes,
+        progress.verified_bytes.min(torrent.selected_bytes),
+    );
     let uploaded = torrent.uploaded_bytes.max(progress.uploaded_bytes);
     let activity = match (torrent.last_activity_unix, progress.last_activity_unix) {
         (Some(old), Some(new)) => Some(old.max(new)),
@@ -379,11 +390,9 @@ pub fn reconcile_progress(job: &mut Job, progress: &TransferProgress) -> Reconci
     };
     let mut files_changed = false;
     for (file, verified) in torrent.files.iter_mut().zip(&progress.file_progress_bytes) {
-        let verified = (*verified).min(file.length);
-        if verified > file.downloaded_bytes {
-            file.downloaded_bytes = verified;
-            files_changed = true;
-        }
+        let verified = checkpoint(file.downloaded_bytes, (*verified).min(file.length));
+        files_changed |= verified != file.downloaded_bytes;
+        file.downloaded_bytes = verified;
     }
     let changed = torrent.downloaded_bytes != downloaded
         || torrent.uploaded_bytes != uploaded
@@ -497,17 +506,19 @@ pub fn reconcile_fact_with_roots(
         }
         BackendFact::Stopped { reason, .. } => {
             let torrent = job.torrent.as_mut().unwrap();
+            // Only a failed write is evidence for the disk guard. Its own
+            // pause is not, or every pause would latch it again.
             let storage_hold = reason == StopReason::StorageFull;
             match reason {
-                StopReason::Paused | StopReason::StorageFull => {
+                StopReason::Paused | StopReason::StorageFull | StopReason::StorageHold => {
+                    let for_storage = reason != StopReason::Paused;
                     torrent.phase = if torrent.ready_at_unix.is_some() {
                         TorrentPhase::PausedSeed
                     } else {
                         TorrentPhase::PausedDownload
                     };
-                    torrent.last_error =
-                        (reason == StopReason::StorageFull).then(|| STORAGE_FULL_ERROR.to_owned());
-                    if storage_hold {
+                    torrent.last_error = for_storage.then(|| STORAGE_FULL_ERROR.to_owned());
+                    if for_storage {
                         torrent.stop_reason = Some(nzbd_types::TorrentStopReason::StorageFull);
                     }
                     // A held torrent stays held; a running one stops.
@@ -553,7 +564,13 @@ pub fn reconcile_fact_with_roots(
         BackendFact::Resumed { .. } => {
             let torrent = job.torrent.as_mut().unwrap();
             torrent.last_error = None;
-            if !job.status.is_stopped() {
+            // Storage stopped this torrent, and the engine then took a start
+            // sent before that was known here. The start is the newer fact.
+            // The scheduler pauses it again if it may not run.
+            let started_since = job.status == JobStatus::Paused
+                && torrent.control_intent == nzbd_types::TorrentControlIntent::Running
+                && torrent.stop_reason == Some(nzbd_types::TorrentStopReason::StorageFull);
+            if !job.status.is_stopped() || started_since {
                 torrent.stop_reason = None;
                 // A newly started backend needs a fresh discovery window;
                 // the previous run's idle clock cannot immediately yield it.
@@ -572,11 +589,15 @@ pub fn reconcile_fact_with_roots(
         }
         BackendFact::Removed { outcome, .. } => {
             let torrent = job.torrent.as_mut().unwrap();
-            if matches!(
-                outcome,
-                RemovalOutcome::RefusedUnsafeRoot | RemovalOutcome::RefusedInventoryMismatch
-            ) {
-                torrent.last_error = Some("torrent removal refused unsafe payload".to_owned());
+            match outcome {
+                RemovalOutcome::RefusedUnsafeRoot | RemovalOutcome::RefusedInventoryMismatch => {
+                    torrent.last_error = Some("torrent removal refused unsafe payload".to_owned());
+                }
+                RemovalOutcome::DataDeletionIncomplete => {
+                    torrent.last_error =
+                        Some("some torrent files could not be deleted; delete again".to_owned());
+                }
+                RemovalOutcome::DataDeleted | RemovalOutcome::DataKept => {}
             }
             ReconcileOutcome {
                 durable_changed: fact_state_changed(&before, job),
@@ -672,6 +693,45 @@ pub fn payload_is_within_root(path: &Path, root: &Path) -> bool {
     }
 }
 
+/// Resolve the links in configured payload roots, because
+/// [`payload_is_within_root`] first compares names and payload paths arrive
+/// resolved. A root that does not exist yet is resolved up to its nearest
+/// existing parent; one that cannot be read is left out.
+pub(crate) fn resolve_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots
+        .iter()
+        .filter_map(|root| {
+            let resolved = resolve_root(root);
+            if resolved.is_none() {
+                tracing::warn!(
+                    root = %root.display(),
+                    "cannot resolve a torrent folder; its torrents will not become ready if it is behind a link"
+                );
+            }
+            resolved
+        })
+        .collect()
+}
+
+fn resolve_root(root: &Path) -> Option<PathBuf> {
+    let absolute = std::path::absolute(root).ok()?;
+    let mut existing = absolute.as_path();
+    let mut missing = Vec::new();
+    loop {
+        match existing.canonicalize() {
+            Ok(mut resolved) => {
+                resolved.extend(missing.iter().rev());
+                return Some(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(existing.file_name()?);
+                existing = existing.parent()?;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 fn normalize_absolute(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
@@ -748,6 +808,7 @@ mod tests {
                 removal_intent: None,
                 removal_outcome: None,
                 removal_confirmed_at_unix: None,
+                created_payload: None,
                 stop_reason: None,
                 files: vec![
                     TorrentFileRecord {
@@ -1131,6 +1192,7 @@ mod tests {
         let progress = TransferProgress {
             downloaded_bytes: 1,
             verified_bytes: 1,
+            verified_settled: true,
             file_progress_bytes: vec![1, 0],
             uploaded_bytes: 7,
             download_bps: 900,
@@ -1269,6 +1331,42 @@ mod tests {
     }
 
     #[test]
+    fn settled_count_corrects_an_inflated_checkpoint_but_not_a_ready_payload() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let mut record = job(10, hash, JobStatus::Downloading);
+        let torrent = record.torrent.as_mut().unwrap();
+        torrent.selected_bytes = 100;
+        torrent.downloaded_bytes = 93;
+        torrent.files[0].length = 100;
+        torrent.files[0].downloaded_bytes = 93;
+        let recorded = |record: &Job| {
+            let torrent = record.torrent.as_ref().unwrap();
+            (torrent.downloaded_bytes, torrent.files[0].downloaded_bytes)
+        };
+        let sample = |verified_settled| TransferProgress {
+            verified_bytes: 1,
+            verified_settled,
+            file_progress_bytes: vec![1],
+            ..Default::default()
+        };
+
+        assert!(!reconcile_progress(&mut record, &sample(false)).durable_changed);
+        assert_eq!(
+            recorded(&record),
+            (93, 93),
+            "a check in progress proves nothing"
+        );
+
+        record.torrent.as_mut().unwrap().ready_at_unix = Some(5);
+        assert!(!reconcile_progress(&mut record, &sample(true)).durable_changed);
+        assert_eq!(recorded(&record), (93, 93));
+
+        record.torrent.as_mut().unwrap().ready_at_unix = None;
+        assert!(reconcile_progress(&mut record, &sample(true)).durable_changed);
+        assert_eq!(recorded(&record), (1, 1));
+    }
+
+    #[test]
     fn transient_fact_preserves_seed_and_pre_download_phases() {
         let hash = "0123456789abcdef0123456789abcdef01234567";
         let mut seed = job(10, hash, JobStatus::Downloading);
@@ -1403,6 +1501,29 @@ mod tests {
             root.path(),
         );
         assert_eq!(storage_full.torrent.as_ref().unwrap().last_error, None);
+    }
+
+    #[test]
+    fn an_incomplete_deletion_is_shown_and_keeps_the_removal_open() {
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let mut job = job(10, hash, JobStatus::Paused);
+        let intent = Some(nzbd_types::TorrentRemovalIntent { delete_data: true });
+        job.torrent.as_mut().unwrap().removal_intent = intent;
+        let outcome = reconcile_fact_with_roots(
+            &mut job,
+            BackendFact::Removed {
+                job: JobId(10),
+                outcome: RemovalOutcome::DataDeletionIncomplete,
+            },
+            None,
+            1,
+            &[],
+        );
+        assert!(outcome.durable_changed);
+        let torrent = job.torrent.unwrap();
+        assert!(torrent.last_error.unwrap().contains("could not be deleted"));
+        assert_eq!(torrent.removal_intent, intent);
+        assert_eq!(torrent.removal_outcome, None);
     }
 
     #[test]
@@ -1560,6 +1681,56 @@ mod tests {
 
         assert!(plan.requests.is_empty());
         assert_eq!(plan.diagnostics, vec![RestoreDiagnostic::UnsafePayloadRoot]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_roots_accept_a_linked_folder_and_still_refuse_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let volume = base.join("volume");
+        let outside = base.join("outside");
+        std::fs::create_dir(&volume).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        symlink(&volume, base.join("link")).unwrap();
+        // The folder is created after its link is resolved, as on a first
+        // start.
+        let roots = resolve_roots(&[base.join("link/films")]);
+        assert_eq!(roots, vec![volume.join("films")]);
+        assert_eq!(
+            resolve_roots(&[PathBuf::from("not-created-yet")]),
+            vec![std::env::current_dir()
+                .unwrap()
+                .canonicalize()
+                .unwrap()
+                .join("not-created-yet")]
+        );
+        let films = volume.join("films");
+        std::fs::create_dir_all(films.join("release")).unwrap();
+        symlink(&outside, films.join("redirect")).unwrap();
+
+        assert_eq!(
+            validate_removal_payload(&films.join("release"), &[], &roots),
+            Ok(())
+        );
+        for escape in [
+            films.join("redirect"),
+            films.join("redirect/not-created-yet"),
+            films.join("../sibling"),
+            films.join("release/../../../outside"),
+            volume.join("films-2"),
+            volume.clone(),
+            outside,
+        ] {
+            assert_eq!(
+                validate_removal_payload(&escape, &[], &roots),
+                Err(RemovalRefusal::UnsafeRoot),
+                "{}",
+                escape.display()
+            );
+        }
     }
 
     #[cfg(unix)]

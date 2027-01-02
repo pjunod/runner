@@ -25,8 +25,8 @@ use crate::backend::{BackendCommand, BackendFact, BackendOwnerPort, RemovalOutco
 use crate::events::Event;
 use crate::failover::{AttemptOutcome, Ladder, SegmentAttempt, Verdict};
 use crate::queue::{
-    active_set, final_status, job_dir_name, next_for_server, pick_par_files, recompute_job_totals,
-    QueueState, SegRef, SelectionCtx, CLIENT_PARAM,
+    active_set_with_recovery, final_status, job_dir_name, next_for_server, pick_par_files,
+    recompute_job_totals, QueueState, SegRef, SelectionCtx, CLIENT_PARAM,
 };
 use crate::rate::{RateLimiter, SpeedMeter};
 use crate::recovery::{DurableFileProof, ProvenRange, WRITER_PROTOCOL};
@@ -50,7 +50,7 @@ use nzbd_types::{
     FileId, Health, Job, JobId, JobKind, JobStatus, PostStage, SegmentState, ServerDef, ServerId,
     StageSpan, TorrentControlIntent, TorrentPayloadDisposition, TorrentPhase, TorrentRemovalIntent,
 };
-use persistence_worker::{IoResult, PersistResult, Persistence};
+use persistence_worker::{IoResult, PersistResult, Persistence, SnapshotWaiter};
 #[cfg(test)]
 #[path = "owner_batch_tests.rs"]
 mod batch_tests;
@@ -375,6 +375,10 @@ pub(crate) enum QueueCommand {
     RecoveryDocument {
         reply: oneshot::Sender<nzbd_state::QueueSnapshotDoc>,
     },
+    JobMetadata {
+        job: JobId,
+        reply: oneshot::Sender<Option<Box<Job>>>,
+    },
     RemoveOrphanTorrentSource {
         job: JobId,
         reply: oneshot::Sender<bool>,
@@ -398,6 +402,12 @@ pub(crate) enum QueueCommand {
     },
     RearmSeedKeepCleared {
         job: JobId,
+        reply: oneshot::Sender<bool>,
+    },
+    /// See [`nzbd_types::TorrentRecord::created_payload`].
+    RecordPayloadCreated {
+        job: JobId,
+        payload: nzbd_types::PathIdentity,
         reply: oneshot::Sender<bool>,
     },
     SyncManagedSeedKeep {
@@ -1105,8 +1115,11 @@ pub(crate) enum EngineMsg {
         server: ServerId,
         outcome: AttemptOutcome,
     },
+    /// A connection could not be opened, or was lost in use.
     ConnectFailed {
         server: ServerId,
+        /// What went wrong, for the log.
+        error: String,
     },
     WriterFinalized {
         job: JobId,
@@ -1333,6 +1346,10 @@ pub(crate) struct Owner {
     terminal_store_dir: PathBuf,
     persistence: Persistence,
     persistence_callbacks: HashMap<u64, Continuation>,
+    /// One whole-queue copy at most is queued or being written.
+    snapshot_in_flight: bool,
+    /// Saves requested meanwhile; the next capture covers all of them.
+    snapshot_waiters: Vec<SnapshotWaiter>,
     // Saturated journal admission is covered by one coalesced owner snapshot.
     // Stop leasing until that snapshot durably covers the latest accepted fact.
     journal_checkpoint: Option<u64>,
@@ -1400,6 +1417,9 @@ pub(crate) struct Owner {
     dest_dir: PathBuf,
     pub(crate) artifacts: Arc<nzbd_state::artifacts::Inventory>,
     torrent_payload_roots: Vec<PathBuf>,
+    /// The torrent roots with their links resolved at startup, when the
+    /// torrent session resolves its own. Payload paths come from there.
+    resolved_torrent_roots: Vec<PathBuf>,
     /// Configured payload roots (completed, failed, category destinations)
     /// that startup reconciles alongside the recorded ones, so every
     /// configured root is a reconciled root even before a row names it.
@@ -1654,7 +1674,9 @@ impl Owner {
             }
 
             // Payload roots and lifecycle reconciliation are runtime work.
-            // Only state-volume metadata is touched before the owner exists.
+            // Only state-volume metadata is touched before the owner exists,
+            // besides resolving the links of enabled torrent folders, which
+            // the torrent session also does before the API is up.
             // Legacy phase-1 global journal: fold once, then retire it.
             let legacy = FsJournal::open(state_dir)?;
             let mut replayed = legacy
@@ -1692,14 +1714,18 @@ impl Owner {
                         file_sizes.insert(rec.file, size);
                     }
                 }
-                if let Some(seg) = state.segment_mut(r) {
-                    if !matches!(seg.state, SegmentState::Done { .. }) {
-                        seg.state = SegmentState::Done {
+                if state
+                    .segment(r)
+                    .is_some_and(|seg| !matches!(seg.state, SegmentState::Done { .. }))
+                {
+                    state.set_segment_state(
+                        r,
+                        SegmentState::Done {
                             offset: rec.offset,
                             len: rec.len,
                             crc: rec.crc32,
-                        };
-                    }
+                        },
+                    );
                 }
             }
             for j in &mut state.jobs {
@@ -1906,6 +1932,8 @@ impl Owner {
                 engine_tx.clone(),
             ),
             persistence_callbacks: HashMap::new(),
+            snapshot_in_flight: false,
+            snapshot_waiters: Vec::new(),
             journal_checkpoint: None,
             journal_checkpoint_inflight: false,
             journal_checkpoint_retry_at: Instant::now(),
@@ -1934,6 +1962,7 @@ impl Owner {
             dest_dir,
             configured_payload_roots: Vec::new(),
             artifacts,
+            resolved_torrent_roots: crate::torrent_runtime::resolve_roots(&torrent_payload_roots),
             torrent_payload_roots,
             engine_tx,
             tracker,
@@ -2058,6 +2087,7 @@ impl Owner {
             let writers_stopped = writers.iter().all(|writer| *writer.stopped.borrow());
             let workers_stopped = self.tracker.len() <= 1;
             let callbacks_drained = self.persistence_callbacks.is_empty()
+                && self.snapshot_waiters.is_empty()
                 && self.io_callbacks.is_empty()
                 && self.payload_active.is_empty()
                 && self.payload_waiting.is_empty()
@@ -2403,7 +2433,7 @@ impl Owner {
                 name,
                 size,
             } => self.accept_file_metadata(job, file, &name, size),
-            EngineMsg::ConnectFailed { server } => self.block_server(server),
+            EngineMsg::ConnectFailed { server, error } => self.block_server(server, &error),
             EngineMsg::WriterFinalized {
                 job,
                 file,
@@ -2667,6 +2697,7 @@ impl Owner {
             command @ (QueueCommand::NoteSeedKeepBlock { .. }
             | QueueCommand::RearmSeedKeepCleared { .. }
             | QueueCommand::SyncManagedSeedKeep { .. }
+            | QueueCommand::RecordPayloadCreated { .. }
             | QueueCommand::BeginManagedSeedRetirement { .. }
             | QueueCommand::CompleteManagedSeedRetirement { .. }
             | QueueCommand::ClaimNativeFailureCleanup { .. }
@@ -3163,7 +3194,15 @@ impl Owner {
                 let _ = reply.send(());
             }
             QueueCommand::RecoveryDocument { reply } => {
-                let _ = reply.send(self.state.to_doc());
+                // Nobody is left to read it once the caller has timed out.
+                if !reply.is_closed() {
+                    let _ = reply.send(self.state.to_doc());
+                }
+            }
+            QueueCommand::JobMetadata { job, reply } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.state.job(job).cloned().map(Box::new));
+                }
             }
             QueueCommand::RemoveOrphanTorrentSource { job, reply } => {
                 let linked = self
@@ -3176,12 +3215,16 @@ impl Owner {
                     let _ = reply.send(false);
                 } else {
                     let sources = self.pending_sources.clone();
-                    self.io_then(
-                        move || sources.remove(job),
-                        move |_, result| {
-                            let _ = reply.send(result.is_ok());
-                        },
-                    );
+                    // The cancel that unlinked it must be durable first, or a
+                    // crash leaves a queued admission without its source.
+                    self.after_requested_saves(move |owner| {
+                        owner.io_then(
+                            move || sources.remove(job),
+                            move |_, result| {
+                                let _ = reply.send(result.is_ok());
+                            },
+                        );
+                    });
                 }
             }
             QueueCommand::ReserveTorrentAdmission {
@@ -4525,6 +4568,7 @@ impl Owner {
                     .job(job)
                     .and_then(|record| record.torrent.as_ref())
                     .and_then(|torrent| torrent.removal_intent);
+                let allowed_roots = self.allowed_torrent_roots();
                 let torrent_command = self.state.job_mut(job).and_then(|record| {
                     let torrent = record.torrent.as_mut()?;
                     torrent.removal_intent = Some(TorrentRemovalIntent {
@@ -4535,7 +4579,7 @@ impl Owner {
                         delete_data: delete_files,
                         content_path: torrent.content_path.clone(),
                         files: torrent.files.clone(),
-                        allowed_roots: self.torrent_payload_roots.clone(),
+                        allowed_roots,
                     })
                 });
                 if let Some(command) = torrent_command {
@@ -6501,14 +6545,19 @@ impl Owner {
                         file: record.file,
                         seg_number: record.segment_number,
                     };
-                    if let Some(segment) = owner.state.segment_mut(reference) {
-                        if !matches!(segment.state, SegmentState::Done { .. }) {
-                            segment.state = SegmentState::Done {
+                    if owner
+                        .state
+                        .segment(reference)
+                        .is_some_and(|segment| !matches!(segment.state, SegmentState::Done { .. }))
+                    {
+                        owner.state.set_segment_state(
+                            reference,
+                            SegmentState::Done {
                                 offset: record.offset,
                                 len: record.len,
                                 crc: record.crc32,
-                            };
-                        }
+                            },
+                        );
                     }
                 }
                 if let Some(record) = owner.state.job_mut(job) {
@@ -6546,6 +6595,15 @@ impl Owner {
     }
 
     fn adopt_authority_then(
+        &mut self,
+        callback: impl FnOnce(&mut Owner, Result<(), nzbd_state::StateError>) + Send + 'static,
+    ) {
+        // A removal still waiting for its save keeps its job's retirement
+        // fence, which refuses the new projection. Settle those first.
+        self.after_requested_saves(move |owner| owner.load_authority_then(callback));
+    }
+
+    fn load_authority_then(
         &mut self,
         callback: impl FnOnce(&mut Owner, Result<(), nzbd_state::StateError>) + Send + 'static,
     ) {
@@ -6679,7 +6737,7 @@ impl Owner {
         {
             excluded.insert(*job, "verification/replacement".into());
         }
-        let allowed_post = self
+        let mut allowed_post = self
             .post_fetch_files
             .iter()
             .filter(|(job, _)| {
@@ -6731,6 +6789,12 @@ impl Owner {
 
             if let Err(e) = self.ensure_allocation(r.job, false) {
                 if matches!(e, nzbd_state::artifacts::Error::Busy(_)) {
+                    if allowed_post.remove(&r.job).is_some() {
+                        // A repair fetch holds no download slot, so its wait
+                        // must not idle the jobs that do.
+                        excluded.insert(r.job, "repair allocation pending".into());
+                        continue;
+                    }
                     // No allocation was admitted and no callback owns this
                     // row. Retain it in the queue and yield this bounded batch
                     // until the payload-capacity wakeup; preserve prior leases.
@@ -6743,6 +6807,7 @@ impl Owner {
                     // Writer retirement owns its own completion/wake-up. It is
                     // transient, not an allocation needing operator review.
                     // Exclude just this job for the rest of this bounded pass.
+                    allowed_post.remove(&r.job);
                     excluded.insert(r.job, "allocation/retirement pending".into());
                     continue;
                 }
@@ -6752,17 +6817,23 @@ impl Owner {
             }
             let writer = self.writer_for(r.job, r.file);
             let Some(generation) = self.writers.get(&r.file).map(|writer| writer.generation) else {
+                if allowed_post.remove(&r.job).is_some() {
+                    // As above: every recovery file's first lease waits here
+                    // for its writer, outside the download slots.
+                    excluded.insert(r.job, "repair writer pending".into());
+                    continue;
+                }
                 // Only an owner-handled persistence completion can publish the
                 // writer. Yield this batch instead of re-selecting its unchanged
                 // Pending segment once per queued job. Keep any leases already
                 // granted and preserve the active-download cap.
                 break;
             };
-            let Some(seg) = self.state.segment_mut(r) else {
+            let Some(message_id) = self.state.segment(r).map(|s| s.message_id.to_string()) else {
                 break;
             };
-            seg.state = SegmentState::Leased { server: server_id };
-            let message_id = seg.message_id.to_string();
+            self.state
+                .set_segment_state(r, SegmentState::Leased { server: server_id });
             let started = if let Some(job) = self.state.job_mut(r.job) {
                 if matches!(job.status, JobStatus::Queued) {
                     job.status = JobStatus::Downloading;
@@ -6844,7 +6915,7 @@ impl Owner {
                 file,
                 seg_number: segment.seg_number,
             };
-            let Some(state) = self.state.segment_mut(reference) else {
+            let Some(state) = self.state.segment(reference) else {
                 continue;
             };
             if let SegmentState::Done {
@@ -6949,13 +7020,14 @@ impl Owner {
                 file,
                 seg_number: segment.seg_number,
             };
-            if let Some(state) = self.state.segment_mut(reference) {
-                state.state = SegmentState::Done {
+            self.state.set_segment_state(
+                reference,
+                SegmentState::Done {
                     offset: segment.offset,
                     len: segment.len,
                     crc: segment.crc,
-                };
-            }
+                },
+            );
             if segment.file_size > 0 {
                 self.file_sizes.insert(file, segment.file_size);
             }
@@ -7168,14 +7240,13 @@ impl Owner {
         );
         set_owner_param(&mut record.params, &format!("*File:proof:{}", file.0), None);
         if let Some(entry) = record.files.iter_mut().find(|entry| entry.id == file) {
-            for segment in &mut entry.segments {
-                if matches!(
+            entry.segments.update_states(|segment| {
+                matches!(
                     segment.state,
                     SegmentState::Done { .. } | SegmentState::Leased { .. }
-                ) {
-                    segment.state = SegmentState::Pending;
-                }
-            }
+                )
+                .then_some(SegmentState::Pending)
+            });
             entry.finalized = false;
             entry.crc32 = None;
         }
@@ -7212,13 +7283,14 @@ impl Owner {
         if file_size > 0 {
             self.file_sizes.insert(file, file_size);
         }
-        let Some(seg) = self.state.segment_mut(r) else {
+        let Some(seg) = self.state.segment(r) else {
             return; // job deleted while the write was in flight
         };
         if matches!(seg.state, SegmentState::Done { .. }) {
             return; // duplicate (e.g. recovery overlap)
         }
-        seg.state = SegmentState::Done { offset, len, crc };
+        self.state
+            .set_segment_state(r, SegmentState::Done { offset, len, crc });
         if let Some(record) = self.state.job_mut(job) {
             // The writer that took this write started from an empty file:
             // the discard it was asked for is done.
@@ -7277,14 +7349,18 @@ impl Owner {
         };
 
         // Release the lease back to pending.
-        if let Some(seg) = self.state.segment_mut(r) {
-            if matches!(seg.state, SegmentState::Leased { .. }) {
-                seg.state = SegmentState::Pending;
-            }
+        if self
+            .state
+            .segment(r)
+            .is_some_and(|seg| matches!(seg.state, SegmentState::Leased { .. }))
+        {
+            self.state.set_segment_state(r, SegmentState::Pending);
         }
 
         match verdict {
-            Verdict::RetrySame { block_server } if block_server => self.block_server(server),
+            Verdict::RetrySame { block_server } if block_server => {
+                self.block_server(server, "connection lost")
+            }
             _ => {}
         }
         if exhausted {
@@ -7294,13 +7370,13 @@ impl Owner {
     }
 
     fn fail_segment(&mut self, r: SegRef) {
-        let Some(seg) = self.state.segment_mut(r) else {
+        let Some(seg) = self.state.segment(r) else {
             return;
         };
         if matches!(seg.state, SegmentState::Done { .. } | SegmentState::Failed) {
             return;
         }
-        seg.state = SegmentState::Failed;
+        self.state.set_segment_state(r, SegmentState::Failed);
         self.attempts.remove(&r);
         if let Some(j) = self.state.job_mut(r.job) {
             recompute_job_totals(j);
@@ -7672,11 +7748,9 @@ impl Owner {
         }
         j.status = JobStatus::Held;
         for f in &mut j.files {
-            for s in &mut f.segments {
-                if matches!(s.state, SegmentState::Leased { .. }) {
-                    s.state = SegmentState::Pending;
-                }
-            }
+            f.segments.update_states(|s| {
+                matches!(s.state, SegmentState::Leased { .. }).then_some(SegmentState::Pending)
+            });
         }
         for f in &j.files {
             if let Some(w) = self.writers.get(&f.id) {
@@ -8654,7 +8728,7 @@ impl Owner {
             .is_some_and(|until| *until > Instant::now())
     }
 
-    fn block_server(&mut self, server: ServerId) {
+    fn block_server(&mut self, server: ServerId, error: &str) {
         let until = Instant::now() + self.tuning.retry_interval;
         let newly = self
             .blocked
@@ -8664,6 +8738,7 @@ impl Owner {
             tracing::warn!(
                 server = server.0,
                 secs = self.tuning.retry_interval.as_secs(),
+                error,
                 "server blocked after connection failure — retrying on a timer"
             );
             self.emit(Event::ServerBlocked {
@@ -9676,10 +9751,8 @@ impl Owner {
     fn update_disk_guard(&mut self) {
         let reading = self.disk_guard.load_full();
         let free = reading.available_bytes;
-        // Hysteresis: a mount that lied once has to prove itself with room
-        // to spare before intake resumes, so a volume hovering at the
-        // floor cannot flap the whole fleet. With no floor configured the
-        // latch is the operator's to clear.
+        // A hold opens only on a complete reading at or above the floor. The
+        // latch opens on evidence from the write that failed, or an operator.
         let was = self.disk_low;
         let was_latched = self.enospc_latched;
         (self.enospc_latched, self.disk_low) = disk_guard_decision(
@@ -9706,7 +9779,6 @@ impl Owner {
                     "configured write volume low on space — downloads held"
                 );
             } else {
-                self.release_torrents_after_storage_recovery();
                 tracing::info!(
                     free = free.unwrap_or_default(),
                     limiting_path = ?reading.limiting_path,
@@ -9714,6 +9786,11 @@ impl Owner {
                 );
             }
             self.publish_guard_change(was, self.disk_low);
+        }
+        // Not only when the guard opens: an operator's override opens it
+        // before this runs, and a pause can be confirmed after it opened.
+        if !self.disk_low {
+            self.release_torrents_after_storage_recovery();
         }
     }
 
@@ -10088,11 +10165,26 @@ impl Owner {
             let Some(torrent) = job.torrent.as_mut() else {
                 continue;
             };
-            if torrent.control_intent == TorrentControlIntent::Running
-                && torrent.phase == TorrentPhase::PausedDownload
-                && torrent.last_error.as_deref() == Some("storage full")
+            // The stop reason decides, because a torrent that finishes as it is
+            // paused loses the error text. One that is also held waits for
+            // that hold to end.
+            let waits_for_storage = torrent.stop_reason
+                == Some(nzbd_types::TorrentStopReason::StorageFull)
+                && matches!(
+                    torrent.phase,
+                    TorrentPhase::PausedDownload | TorrentPhase::PausedSeed
+                );
+            // One that is being removed never starts, and its error is about that.
+            if job.status == JobStatus::Paused
+                && torrent.removal_intent.is_none()
+                && torrent.control_intent == TorrentControlIntent::Running
+                && waits_for_storage
             {
-                torrent.phase = TorrentPhase::Queued;
+                // A finished torrent keeps its phase until the engine starts
+                // it, as when a user resumes it.
+                if torrent.ready_at_unix.is_none() {
+                    torrent.phase = TorrentPhase::Queued;
+                }
                 torrent.last_error = None;
                 torrent.stop_reason = None;
                 job.status = JobStatus::Queued;
@@ -10360,9 +10452,11 @@ impl Owner {
         for job in self.pending_control_revisions.keys() {
             unavailable.insert(*job, "control persistence pending".into());
         }
-        let mut desired = active_set(
+        let mut desired = active_set_with_recovery(
             &self.state,
             &unavailable,
+            &self.post_fetch_files,
+            true,
             self.quota_reached || self.disk_low,
             unix_now(),
         )
@@ -10425,9 +10519,11 @@ impl Owner {
     }
 
     fn rebalance_download_budget(&mut self, usenet_rate_bps: u64) {
-        let active = active_set(
+        let active = active_set_with_recovery(
             &self.state,
             &self.delegated,
+            &self.post_fetch_files,
+            true,
             self.quota_reached || self.disk_low,
             unix_now(),
         );
@@ -10583,7 +10679,8 @@ impl Owner {
                         RemovalOutcome::DataDeleted => Some(TorrentPayloadDisposition::Deleted),
                         RemovalOutcome::DataKept => Some(TorrentPayloadDisposition::Retained),
                         RemovalOutcome::RefusedUnsafeRoot
-                        | RemovalOutcome::RefusedInventoryMismatch => None,
+                        | RemovalOutcome::RefusedInventoryMismatch
+                        | RemovalOutcome::DataDeletionIncomplete => None,
                     };
                     if let Some(disposition) = disposition {
                         let before = self.state.job(*job).cloned();
@@ -10595,8 +10692,12 @@ impl Owner {
                             .job_mut(*job)
                             .and_then(|record| record.torrent.as_mut())
                         {
-                            torrent.removal_outcome = Some(disposition);
-                            torrent.removal_confirmed_at_unix = Some(unix_now());
+                            // A repeated removal finds nothing left to
+                            // delete, which does not undo the deletion.
+                            if torrent.removal_outcome != Some(TorrentPayloadDisposition::Deleted) {
+                                torrent.removal_outcome = Some(disposition);
+                                torrent.removal_confirmed_at_unix = Some(unix_now());
+                            }
                             if let Some(row) = self.state.job_mut(*job) {
                                 if let Some(mut marker) =
                                     crate::torrent_acquisitions::seed_retirement(row)
@@ -10659,13 +10760,14 @@ impl Owner {
             };
             let terminal_failure = matches!(&fact, BackendFact::Failed { .. });
             let latest = self.torrent_progress.get(&job_id).cloned();
+            let allowed_roots = self.allowed_torrent_roots();
             if let Some(job) = self.state.job_mut(job_id) {
                 let outcome = crate::torrent_runtime::reconcile_fact_with_roots(
                     job,
                     fact,
                     latest.as_ref(),
                     unix_now(),
-                    &self.torrent_payload_roots,
+                    &allowed_roots,
                 );
                 self.dirty |= outcome.durable_changed;
                 if terminal_failure && !crate::torrent_acquisitions::is_managed_seed(job) {
@@ -10676,16 +10778,52 @@ impl Owner {
                     }
                 }
                 if outcome.storage_hold {
-                    let whence = self
-                        .torrent_payload_roots
-                        .first()
+                    let payload_root = job
+                        .torrent
+                        .as_ref()
+                        .map(|torrent| torrent.payload_root.clone())
+                        .unwrap_or_default();
+                    let dir = self.torrent_write_root(payload_root);
+                    let whence = dir
+                        .as_ref()
                         .map(|root| format!("torrent payload write under {}", root.display()))
                         .unwrap_or_else(|| "torrent payload write".to_owned());
-                    let dir = self.torrent_payload_roots.first().cloned();
                     self.observe_out_of_space_in(&whence, dir);
                 }
             }
         }
+    }
+
+    /// Every folder a torrent payload may be in, by its configured name and
+    /// with its links resolved.
+    fn allowed_torrent_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.torrent_payload_roots.clone();
+        roots.extend(self.resolved_torrent_roots.iter().cloned());
+        roots
+    }
+
+    /// The configured folder that holds a torrent's payload, under its
+    /// configured name, which is how the disk guard knows its volume. The
+    /// recorded folder has its links resolved. A torrent without a recorded
+    /// folder uses the default one, which comes first.
+    fn torrent_write_root(&self, payload_root: PathBuf) -> Option<PathBuf> {
+        if payload_root.as_os_str().is_empty() {
+            return self.torrent_payload_roots.first().cloned();
+        }
+        self.torrent_payload_roots
+            .iter()
+            .filter_map(|root| {
+                [Some(root.clone()), root.canonicalize().ok()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|form| payload_root.starts_with(form))
+                    .map(|form| form.components().count())
+                    .max()
+                    .map(|depth| (depth, root))
+            })
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, root)| root.clone())
+            .or(Some(payload_root))
     }
 
     /// Complete the ordered torrent terminal transition:
@@ -11761,6 +11899,7 @@ fn save_spacing(last_save_ms: u64) -> Duration {
 fn combine_crcs(sorted: &[(u64, u32, u32)]) -> Option<u32> {
     let mut expect = 0u64;
     let mut acc: Option<u32> = None;
+    let mut combiner = nzbd_yenc::Crc32Combiner::new();
     for (off, len, crc) in sorted {
         if *off != expect {
             return None;
@@ -11768,7 +11907,7 @@ fn combine_crcs(sorted: &[(u64, u32, u32)]) -> Option<u32> {
         expect += *len as u64;
         acc = Some(match acc {
             None => *crc,
-            Some(prev) => nzbd_yenc::crc32_combine(prev, *crc, *len as u64),
+            Some(prev) => combiner.combine(prev, *crc, u64::from(*len)),
         });
     }
     acc

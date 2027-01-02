@@ -12,6 +12,8 @@
 //! Public surface: [`Engine::spawn`] → [`EngineHandle`].
 
 mod admissions;
+#[cfg(test)]
+mod alloc_probe;
 pub mod archive_probe;
 pub mod automatic_control;
 pub mod backend;
@@ -778,6 +780,7 @@ impl Engine {
             if !server.active {
                 continue;
             }
+            let own_cuts = Arc::<pool::OwnCuts>::default();
             for conn_index in 0..server.max_connections.max(1) {
                 tracker.spawn(pool::connection_task(pool::ConnCtx {
                     server: server.clone(),
@@ -788,6 +791,7 @@ impl Engine {
                     budgets: budget_rx.clone(),
                     budget_tracker: budget_tracker.clone(),
                     peeks: peeks.queue(server.id),
+                    own_cuts: own_cuts.clone(),
                     limiter: limiter.clone(),
                     meter: meter.clone(),
                     cancel: cancel.clone(),
@@ -1139,12 +1143,9 @@ impl EngineHandle {
     /// Queue metadata for control operations and deletion history. This does
     /// not grant payload access or establish that downloaded bytes are valid.
     pub async fn queue_job_metadata(&self, job: JobId) -> Result<Option<Job>, EngineError> {
-        Ok(self
-            .recovery_document()
-            .await?
-            .jobs
-            .into_iter()
-            .find(|record| record.id == job))
+        let (reply, rx) = oneshot::channel();
+        self.send(QueueCommand::JobMetadata { job, reply }).await?;
+        Ok(owner_reply(rx).await?.map(|record| *record))
     }
     pub async fn remove_orphan_torrent_source(&self, job: JobId) -> Result<bool, EngineError> {
         self.roundtrip_bool(|reply| QueueCommand::RemoveOrphanTorrentSource { job, reply })
@@ -2069,13 +2070,7 @@ impl EngineHandle {
         if authority.as_ref().is_some_and(|check| !check()) {
             return Ok(Err("execution authority is no longer live".into()));
         }
-        let Some(record) = self
-            .recovery_document()
-            .await?
-            .jobs
-            .into_iter()
-            .find(|record| record.id == job)
-        else {
+        let Some(record) = self.queue_job_metadata(job).await? else {
             return Ok(Err("job not found".into()));
         };
         let Some(control) = record
@@ -2925,13 +2920,7 @@ impl EngineHandle {
             } else {
                 false
             };
-            let exists = cleanup_exists
-                || self
-                    .recovery_document()
-                    .await?
-                    .jobs
-                    .iter()
-                    .any(|record| record.id == job);
+            let exists = cleanup_exists || self.queue_job_metadata(job).await?.is_some();
             if !exists {
                 return Ok(None);
             }

@@ -1,12 +1,266 @@
 # nzbd — Project Status
 
+## The queue page shows work in progress first — 2027-01-02 (no version bump)
+
+**Waiting to post-process** sat above the processing stages, so a long backlog
+pushed the jobs being unpacked, repaired or moved down the page. It now sits
+directly above **Waiting**, and both waiting sections come last. The web page
+and the mobile app use the same order.
+
+## A pause no longer fails a job that is fetching repair files — 2027-01-02 (no version bump)
+
+Repair waits up to `par_fetch_timeout_secs` (600) for the PAR2 files it asked
+for. That clock kept running while downloads were paused or over quota, so ten
+minutes of either failed the job and could delete its source. Pausing or
+resuming the job itself could also end the wait at once, because the queue does
+not answer for a job while it saves that change.
+
+The clock now stops while a pause, hold or quota keeps the queue from fetching
+for the job, and an unanswered read is retried. The job gives up its
+post-processing slot meanwhile, so other jobs can be processed. A cluster
+worker keeps the slot. Low disk space still spends the time: the waiting job
+can itself be what the out-of-space hold waits for.
+
+## Giving up on a download no longer counts as a server failure — 2027-01-01 (no version bump)
+
+When Runner gives up on a download it cuts the connections that are waiting for
+its articles, because a response already asked for cannot be skipped. It
+reported that as a connection failure. An article of another download waiting
+on the same connection was enough to block the whole server for 10 seconds, and
+so was a provider refusing the reconnect because it still counted the old
+connection. On nuc4 the only news server was blocked twice in a minute, each
+time two to three seconds after a download was given up. The log did not say
+which of the two it was.
+
+- A connection Runner cuts itself no longer blocks the server, and does not
+  lower the pipeline depth.
+- For 10 seconds after such a cut, a refused login on any of that server's
+  connections does not block it either. Only the refused connection waits, 1, 2
+  and then 4 seconds, while the others keep downloading. A server that does not
+  answer, or keeps refusing, is blocked as before.
+- The log line for a blocked server now names the error.
+
+## Repair no longer waits behind a long download — 2027-01-02 (no version bump)
+
+A 5.3 GB release with one missing article out of 7,394 failed as beyond repair
+and was deleted. Repair had asked for a recovery file, but with
+`max_active_downloads = 1` that fetch competed for the single download slot. A
+priority-100 download held it, and nothing was fetched in the 10 minutes
+repair waits.
+
+Recovery files now download outside the slot limit and ahead of regular jobs.
+The number of regular downloads is unchanged, and a repair fetch no longer
+pushes a running torrent out of its slot. Pausing and quotas still stop
+recovery fetches.
+
+## A very large file no longer stalls Runner while it is finalized — 2027-01-01 (no version bump)
+
+On nuc4 an 83 GB file finished downloading just as Runner was replaced. After
+the restart Runner had to finalize it, which needs the file's CRC merged from
+its 115,000 articles. Each merge built the same 32x32 matrix again, 4.5 seconds
+in all, on the loop that serves every job. Finalizing is retried until the
+file's writer is ready, so the attempts ran back to back, the replies that
+would have made the writer ready hardly got a turn, and nothing downloaded for
+several minutes.
+
+The matrix depends only on the article length, so it is now kept until the
+length changes, which in most files is only at the last article. Merging
+118,000 CRCs took 1,498 ms before and 9 ms now on a Mac, with the same result.
+The PAR2 quick check merges its slice CRCs the same way.
+
+## A large queue is held in memory once — 2027-01-01 (no version bump)
+
+The fix below limited waiting saves, but Runner still copied every article
+record (about half a gigabyte for 4.46 million segments) each time it saved,
+and kept a second set to recognize unchanged jobs. Copying and freeing millions
+of small strings also left the allocator holding memory it could not return, so
+each save could raise the process size for good.
+
+Copies of a job now share its article lists, and only a file that changes gets
+its own. The saved file, the order of saves and what a save confirms are the
+same as before.
+
+Measured on Linux with a synthetic queue of that size:
+
+| | Before | Now |
+|---|---|---|
+| After startup | 1,255 MB | 714 MB |
+| After 72 small and 6 large additions | 3,757 MB, still rising | 747 MB, flat |
+
+The version that was killed reached 22 GB in the same test on a Mac.
+`queue_memory_bench` in `nzbd-engine` repeats it. Active downloads at this size
+were not measured.
+
+## Pending saves no longer each hold a copy of the queue — 2027-01-01 (no version bump)
+
+Runner on nuc4 grew to 25-29 GB and the kernel killed it 123 times in a day.
+Its queue had 218 jobs with 4.46 million segments (538 MB as JSON), about half
+a gigabyte per copy in memory. Two things copied all of it:
+
+- Every state change that must be durable queued its own copy for the disk
+  thread. The thread's queue is limited to 256 requests, which did not limit
+  the copies inside them, so a slow disk filled the memory. Now one copy exists
+  at a time. Changes made while it is written wait for the next one, which is
+  taken after them and covers them all. A failed save still fails every change
+  that waited for it.
+- Each release of a held job copied the queue to read one row, eight at a time
+  every five seconds. It now reads only that row, as do the other lookups of a
+  single job.
+
+Two tests measure the allocated memory and fail on the old code.
+
+## A torrent can always be removed — 2026-12-30 (no version bump)
+
+Deleting an unfinished torrent with its data was always refused, because Runner
+saves the payload path only when a torrent finishes. The refused removal stayed
+saved, and a restart leaves out torrents that are being removed. After that,
+every delete was ignored, with or without data, and the row could not be
+removed. A removal cut short by a restart got stuck the same way.
+
+An unfinished torrent is now deleted from the folder and file list recorded
+when it was added. The checks for a finished torrent apply: the folder must be
+in a configured torrent folder, and the files must match the record exactly. If
+the unfinished torrent's folder or file is itself a link, deletion is refused.
+
+A torrent the engine does not have can now be removed too, so rows already
+stuck go away when deleted again. Without data, only the row is removed. With
+data, the files are found from the saved record and `.torrent`, checked in the
+same way, and deleted without the engine.
+
+Files that are not the torrent's own are kept. If a torrent is added over files
+that exist, the engine refuses it but its row stays. So Runner now records when
+the engine has created all of a torrent's files itself, with the inode and
+creation time of the torrent's own folder or single file. An unfinished torrent
+without that record deletes no files, nor does one whose folder is no longer the
+same, for example because another disk is mounted there. Three cases follow from
+this. An unfinished torrent from an earlier version has no record, a file system
+may change its inodes when it is mounted again, and a folder may have been
+replaced by a copy. Deleting such a torrent with data removes the row and keeps
+the files, which must then be deleted by hand.
+
+No torrent deletes files that another loaded torrent uses. If two jobs have the
+same torrent in different folders, removing one leaves the other alone. The
+history record says whether data was deleted or kept, and the web UI no longer
+says it was deleted before that is known.
+
+Runner also reported data as deleted when it was not, because the engine only
+logs a file it cannot delete. Runner now looks for the files afterwards. If any
+is left, the row stays with an error and can be deleted again. If none was there
+to begin with, for example because their volume is not mounted, the row is
+removed and recorded as "data kept".
+
+Files a version before the named folders left loose in the shared folder are
+not found, so they stay when such a row is deleted.
+
+## Torrents under a symlinked folder finish — 2026-12-30 (no version bump)
+
+With a torrent folder that is a link, or is below one, a finished torrent never
+became ready. The torrent engine reports payload paths with links resolved,
+while the queue compared them with the folder as configured and dropped the
+report. Its data could not be deleted either, because only a ready torrent has
+a recorded path.
+
+The queue now also knows each torrent folder with its links resolved, which it
+works out once at startup, as the torrent engine does. The check that keeps a
+payload inside its folder is unchanged, so a path that leaves it through `..`
+or a link is still refused. A link that is pointed elsewhere while Runner runs
+takes effect at the next start; finished torrents recorded under the old target
+are then not restored, as before. Restart recovery already compared resolved
+folders.
+
+Deleting the last single-file torrent of a category removed the category's
+folder with it. Behind a link that left a dangling link, which would have
+stopped the next start. The folder now stays as it is.
+
+## Disk-full handling and upload totals of torrents — 2026-12-30 (no version bump)
+
+Four faults around a full disk and a pause, each with a test that fails without
+its fix:
+
+- A start that crossed a full-disk report left a finished torrent running while
+  the queue showed it as paused. The start is the newer fact, so the torrent
+  now shows as seeding. One the user paused stays paused.
+- Every full disk was recorded against the first torrent folder, so Runner
+  could test a volume with room and lift the hold too early. It is now recorded
+  against the folder the torrent writes to. The disk guard's own pauses were
+  also counted as failed writes, which latched the guard again; they no longer
+  are.
+- Resuming the queue cleared the out-of-space hold but left the torrents it had
+  paused. They are now released whenever the disk guard is open, which also
+  covers a pause confirmed just after it opened, and a torrent that finished as
+  it was paused. A torrent on another hold waits for that hold.
+- The engine counts uploads from zero each time a torrent goes live, so uploads
+  after a pause were missing from the total and from the seed ratio until they
+  passed the old count. Each run is now added to the total.
+
+## Torrents recover from an engine error — 2026-12-30 (no version bump)
+
+A torrent whose engine state became an error, for example on a full disk, was
+dead until Runner restarted. Three things kept it there. Runner dropped every
+later start as a repeat of the first. The engine still counted the torrent as
+running, so a resume did nothing. And the engine's own restart refuses files
+that exist, unless the torrent was restored when Runner started. A pause was
+refused as well.
+
+If such a restart did begin, the engine refused a pause until its disk check
+ended and then went live, while Runner showed the torrent as paused.
+
+Runner now replaces a failed torrent with a fresh, paused one that checks its
+files again, and holds the start until that check ends. The engine never runs a
+check that would go live by itself, so a pause always takes effect. A torrent
+that fails again without progress waits before its next restart, from 30 seconds
+up to an hour, because each one reads the whole payload. The queue shows it as
+downloading meanwhile. A pause by the user ends that wait. If all its files are
+gone it does not restart, because their volume is probably not mounted.
+
+## Multi-file torrents get their own folder — 2026-12-30 (no version bump)
+
+A finished multi-file torrent showed "missing files" with every file present.
+The engine wrote its files straight into the shared torrent folder, while
+Runner looked for them in a folder named after the torrent. Two torrents with
+a file of the same name would also have written to the same path.
+
+One rule in `nzbd-torrent` (`PayloadLayout`) now decides the folder for the
+download, the existing-path checks, restart recovery and the reported path. A
+multi-file torrent gets a named folder. A media-manager torrent already has a
+private folder and keeps its files directly in it. The qBittorrent file list
+includes the folder, so its names still resolve against `save_path`.
+
+A start that arrived while the engine was still checking the disk began a
+second check of the same torrent. The check that ended last found its files
+already handed over and failed the torrent, and Runner did not send the start
+again. Such a start now waits until the check ends.
+
+After a restart, a torrent with padding files selected the wrong files. Runner
+numbers files without padding and the engine counts it, so the later files were
+left out: a finished torrent never became ready, and an unfinished one would
+have skipped them. The numbers are now translated.
+
+Files an earlier version left loose in the shared folder are not moved. Stop
+Runner and move them into `<torrent folder>/<torrent name>/` before the new
+version first starts, or the torrent downloads again.
+
+## Torrent progress counts only verified data — 2026-12-30 (no version bump)
+
+A new 94 GiB torrent showed 93% with under 1 GiB downloaded. While rqbit checks
+the disk it reports how far the scan has read, missing pieces included, in the
+same field it later uses for verified bytes. Runner recorded that as verified,
+and the checkpoint could only rise. The false bytes were also charged to
+download usage and quota.
+
+The scan position is no longer reported as progress. Once the check finishes,
+the engine's count replaces the checkpoint of a torrent that is not yet ready,
+so records already inflated correct themselves. Their false bytes stay in the
+usage totals, and the real download is charged as it arrives. A moving disk
+check still counts as activity, so a long one keeps its download slot.
+
 ## Runner mobile — Marquee touch targets — 2026-12-29
 
-Codex prepared the mobile change on `codex/marquee-native-targets-81f3`
-for E-81F3ED3D82. Independent review and mobile verification are pending.
+Display choices measured 36 pt high on iOS and 36 dp on Android, below the
+touch minimum. Measured again on a simulator and an emulator after the change,
+both pass. No physical phone was used.
 
-The coordinator measured 36 pt on iOS and 36 dp on Android for Display
-choices. With the Marquee layout active, the picker, shared action buttons,
+With the Marquee layout active, the picker, shared action buttons,
 priority chips and tabs reserve at least 48 by 48 logical units. Sheet titles
 wrap beside Done and Close, and the Add form can scroll on short screens.
 The regression opens Display and switches layouts with the Marquee palette

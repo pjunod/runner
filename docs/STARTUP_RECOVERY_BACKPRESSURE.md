@@ -175,3 +175,23 @@ The owner tests are already selected by `make fast-check-startup`.
 No production restart, payload deletion, forced status edit, or deployment
 was performed during diagnosis or local implementation. Existing real-data
 holds continue through their normal identity-checked recovery transitions.
+
+## 8. Snapshot admission is bounded in bytes (2027-01-01)
+
+A snapshot request owned a copy of the whole queue, so the lane's 256 slots did
+not bound memory. (Article records are now shared, not copied; see
+[snapshot encoding](QUEUE_SNAPSHOT_ENCODING.md#one-copy-of-the-article-records-2027-01-01).) `persist_then` now keeps at most one copy queued or being
+written. Requests made meanwhile wait as continuations (at most 256) and share
+the next capture. It is taken after every one of them, in lane order, so it
+covers their changes and all journal appends sent before it, and compaction
+cannot remove a fact outside the captured document.
+
+Requests share the result of their capture: success acknowledges all of them,
+failure refuses all. A request made while this node held the queue is refused,
+not written to the worker store, if authority is lost before its capture.
+
+Nothing may rely on lane order between `persist_then` and a later request: a
+waiting save is not in the lane yet. Use the continuation, or
+`after_requested_saves` where the save was requested elsewhere, as authority
+adoption and orphan torrent source removal do. Reading one job uses `queue_job_metadata`, never
+`recovery_document`.

@@ -124,8 +124,10 @@ untraced windows were 57.2 MiB/s and later 18.0 MiB/s while recovery progressed;
 these do not satisfy the target.
 
 The bounded `SnapshotEncoder` consumes the already-owned snapshot document. It
-reuses a job fragment only after **full derived equality of the current job**,
+reuses a job fragment only when **every field of the current job is unchanged**,
 including every file, segment, proof, generation, Keep flag, status and stage.
+Article lists compare by identity (see "One copy of the article records"); all
+other fields compare by value.
 Root fields, pending admissions and URL admission receipts are encoded from the
 current document every time. Job ordering, first-element comma placement,
 insertions and deletions are preserved; duplicate IDs are freshly encoded.
@@ -144,11 +146,11 @@ trailing frames/data. Plain JSON and version 1 remain readable.
 
 The authoritative encoder's retention budget is 768 MiB of **estimated allocated
 capacity**, and the independent worker encoder has 64 MiB. Accounting walks
-nested Vec capacities, String capacities, boxed message IDs and frame capacities,
+nested Vec capacities, String capacities and frame capacities,
 with double-capacity plus per-allocation headroom and a map reserve. Oversized
 entries are not retained. This is not an RSS cap: the owned incoming document,
 encoded output and temporary changed fragment also occupy memory. Staging is
-bounded to 256 MiB of staged compressed fragments. A changed job or root fragment
+bounded to 384 MiB of staged compressed fragments. A changed job or root fragment
 over 128 MiB selects fallback after serialization; that threshold is not a hard
 cap on its temporary serialization Vec. Oversized documents fall back to the original complete encoding after releasing
 staged/cache buffers. Queues beyond the 1 GiB compressed-document limit remain
@@ -158,7 +160,7 @@ RSS separately, including its comparison documents and buffers.
 Each store keeps its own cache. Cache contents are an accelerator even after a
 failed save: no callback succeeds until the same file-sync, fencing, rename and
 directory-sync sequence completes. Journal compaction still follows that commit.
-Full equality prevents a failed-save cache from substituting stale metadata.
+The unchanged-field check prevents a failed-save cache from substituting stale metadata.
 Exhaustive field audits and differential tests require new persisted fields to
 remain covered.
 
@@ -173,6 +175,34 @@ cold-cache, warm-cache and largest-job-changed timings, exact byte round trips,
 reuse counts, structural memory estimates and benchmark peak RSS. It starts no
 engine and writes no state. A live deployment is justified only after measured
 benefit, full durability qualification and review.
+
+### One copy of the article records (2027-01-01)
+
+Article records are nearly all of a large queue: 490 of 518 MB for the
+4.46-million-segment queue that exhausted a 30 GiB host. Every job clone used to
+copy them: each save, each rollback image, each `export_job`, and the encoder's
+own comparison copy. The constant copying of millions of small strings also left
+the allocator holding memory it could not return.
+
+`FileEntry::segments` is a `SegmentList`: an immutable shared slice. Cloning a job
+takes references. Changing an article copies that one file's records if a clone
+still shares them, and nothing otherwise. The type has no `DerefMut`, so each
+mutation is explicit, and passes that change nothing leave a list shared.
+
+The encoder keeps a weak `SegmentListId` per file instead of the records. A list
+with the same identity has the same content, because `Arc` never allows in-place
+mutation while another reference exists, weak ones included, and the address
+cannot be reused while the id exists. An equal but rebuilt list only costs one
+more encoding. Do not add interior mutability to `Segment`; it would break this.
+
+`cargo run --release -p nzbd-engine --example queue_memory_bench -- NEW_DIR`
+runs a real engine on a synthetic queue of that size and reports requested and
+resident memory through startup, saves, bursts of adds and idle.
+
+On Linux (glibc 2.35, 16 worker threads) the previous build rose from 1,255 MB
+to 3,757 MB resident over 72 small and 6 large additions while requesting only
+929 MB; `malloc_trim` returned it to 960 MB, which identifies allocator retention
+rather than a leak. This build stayed between 714 and 747 MB.
 
 ### Native CPU qualification
 

@@ -390,7 +390,12 @@ fn payload_roots(cfg: &nzbd_config::Config) -> Vec<PathBuf> {
     roots
 }
 
+/// Empty while torrents are disabled, so that a folder nothing uses, perhaps
+/// on a volume that hangs, is never touched.
 fn torrent_payload_roots(cfg: &nzbd_config::Config) -> Vec<PathBuf> {
+    if !cfg.torrent.enabled {
+        return Vec::new();
+    }
     let mut roots = vec![cfg.torrent_dir()];
     roots.extend(
         cfg.categories
@@ -1963,6 +1968,15 @@ mod anyhow_lite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn torrent_folders_are_left_alone_while_torrents_are_disabled() {
+        let mut cfg = nzbd_config::Config::default();
+        cfg.torrent.enabled = false;
+        assert!(torrent_payload_roots(&cfg).is_empty());
+        cfg.torrent.enabled = true;
+        assert_eq!(torrent_payload_roots(&cfg), vec![cfg.torrent_dir()]);
+    }
 
     #[test]
     fn missing_primary_after_known_security_never_selects_default_or_stale_mirror() {

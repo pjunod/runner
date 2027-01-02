@@ -213,16 +213,14 @@ pub(crate) fn prepare(
         if record.file_size > 0 {
             file_sizes.insert(record.file, record.file_size);
         }
-        if let Some(segment) = file
-            .segments
-            .iter_mut()
-            .find(|segment| segment.number == record.segment_number)
-        {
-            segment.state = SegmentState::Done {
+        if file.segments.set_state(
+            record.segment_number,
+            SegmentState::Done {
                 offset: record.offset,
                 len: record.len,
                 crc: record.crc32,
-            };
+            },
+        ) {
             imported_files.insert(file.id);
         }
     }
@@ -282,17 +280,20 @@ impl PreparedImport {
             else {
                 continue;
             };
-            for segment in &mut file.segments {
-                if let Some(existing) = existing.segments.iter().find(|existing| {
-                    existing.number == segment.number && existing.message_id == segment.message_id
-                }) {
-                    if matches!(existing.state, SegmentState::Done { .. })
-                        && !matches!(segment.state, SegmentState::Done { .. })
-                    {
-                        segment.state = existing.state;
-                    }
+            file.segments.update_states(|segment| {
+                if matches!(segment.state, SegmentState::Done { .. }) {
+                    return None;
                 }
-            }
+                existing
+                    .segments
+                    .iter()
+                    .find(|existing| {
+                        existing.number == segment.number
+                            && existing.message_id == segment.message_id
+                    })
+                    .map(|existing| existing.state)
+                    .filter(|state| matches!(state, SegmentState::Done { .. }))
+            });
         }
         recompute_job_totals(incoming);
     }

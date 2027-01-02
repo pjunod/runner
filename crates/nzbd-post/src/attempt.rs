@@ -20,6 +20,24 @@ pub(crate) struct Completion {
     pub outcome: String,
     pub proof: FinalizationProof,
 }
+/// An attempt's place among the concurrent post-processing jobs. It can be
+/// given up while the attempt only waits, and must be held again before the
+/// attempt touches the payload.
+pub struct PostSlot {
+    slots: Arc<tokio::sync::Semaphore>,
+    permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+}
+impl PostSlot {
+    pub(crate) fn new(
+        slots: Arc<tokio::sync::Semaphore>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            slots,
+            permit: Mutex::new(Some(permit)),
+        })
+    }
+}
 #[cfg(test)]
 pub(crate) type RepairObserver = Arc<dyn Fn(u64, u32, u32) + Send + Sync>;
 pub(crate) struct AttemptControl {
@@ -27,6 +45,7 @@ pub(crate) struct AttemptControl {
     pub repair_observer: Option<RepairObserver>,
     pub cancel: CancellationToken,
     pub workers: TaskTracker,
+    slot: Option<Arc<PostSlot>>,
     pub use_guard: Mutex<Option<AttemptUse>>,
     pub source: Option<SourceGeneration>,
     pub completion: Mutex<Option<Completion>>,
@@ -122,6 +141,7 @@ impl AttemptControl {
             repair_observer: ctx.repair_observer.clone(),
             cancel,
             workers: ctx.workers.clone(),
+            slot: ctx.slot.clone(),
             source: guard.as_ref().map(|guard| guard.source().clone()),
             use_guard: Mutex::new(guard),
             completion: Mutex::new(None),
@@ -138,6 +158,36 @@ impl AttemptControl {
         self.workers.wait().await;
         self.checkpoint().map_err(PostError::Io)?;
         Ok(())
+    }
+    /// Let another job use this attempt's slot until [`Self::retake_slot`].
+    pub fn yield_slot(&self) {
+        if let Some(slot) = &self.slot {
+            slot.permit.lock().unwrap().take();
+        }
+    }
+    /// Hold a slot again, waiting for one if it was given up.
+    ///
+    /// A pending restart waits for the repair that this attempt is in, while
+    /// jobs parked before their own repair keep their slots until it is over.
+    /// The attempt then continues without a slot, or none of them would.
+    pub async fn retake_slot(&self) -> Result<(), PostError> {
+        if let Some(slot) = &self.slot {
+            if slot.permit.lock().unwrap().is_none() {
+                let draining = async {
+                    while !nzbd_engine::restart_drain() {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    }
+                };
+                let permit = tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => None,
+                    permit = slot.slots.clone().acquire_owned() => permit.ok(),
+                    _ = draining => None,
+                };
+                *slot.permit.lock().unwrap() = permit;
+            }
+        }
+        self.checkpoint().map_err(PostError::Io)
     }
     pub fn checkpoint(&self) -> std::io::Result<()> {
         if self.cancel.is_cancelled() || !(self.authority)() {

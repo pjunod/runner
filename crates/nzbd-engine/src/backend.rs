@@ -100,6 +100,9 @@ pub enum BackendCommand {
 pub struct TransferProgress {
     pub downloaded_bytes: u64,
     pub verified_bytes: u64,
+    /// The backend has finished checking, so its verified counts are current
+    /// facts that may correct a higher checkpoint, not only raise it.
+    pub verified_settled: bool,
     /// Hash-verified content-file bytes in the persisted inventory order.
     pub file_progress_bytes: Vec<u64>,
     pub uploaded_bytes: u64,
@@ -127,6 +130,9 @@ pub enum StopReason {
     /// The write path hit ENOSPC or EDQUOT. This is a live hold, not a
     /// terminal engine failure.
     StorageFull,
+    /// The disk guard's own pause took effect. The torrent waits for space
+    /// like the others, but none of its writes failed.
+    StorageHold,
     SchedulerYield,
     /// Previously admitted payload is absent or no longer matches metadata.
     /// The job remains recoverable through restore/recheck.
@@ -142,6 +148,8 @@ pub enum RemovalOutcome {
     DataKept,
     RefusedUnsafeRoot,
     RefusedInventoryMismatch,
+    /// Deletion was tried, but payload files are still there.
+    DataDeletionIncomplete,
 }
 
 /// A display-safe backend failure. The adapter must redact passkeys, query
@@ -361,6 +369,7 @@ mod tests {
             removal_intent: None,
             removal_outcome: None,
             removal_confirmed_at_unix: None,
+            created_payload: None,
             stop_reason: None,
             files: Vec::new(),
             total_bytes: 100,

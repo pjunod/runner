@@ -74,7 +74,8 @@ fn pending_job(id: u32, file: FileId) -> Job {
                 number: 1,
                 size: 1,
                 state: SegmentState::Pending,
-            }],
+            }]
+            .into(),
         }],
         totals: Default::default(),
         status: JobStatus::Queued,
@@ -224,8 +225,8 @@ async fn same_root_verification_yields_to_resumed_job_after_publishing_progress(
     resumed.status = JobStatus::Queued;
     resumed.priority = 100;
     let resumed_bytes = b"resume";
-    resumed.files[0].segments[0].size = resumed_bytes.len() as u32;
-    resumed.files[0].segments[0].state = SegmentState::Done {
+    resumed.files[0].segments.make_mut()[0].size = resumed_bytes.len() as u32;
+    resumed.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: resumed_bytes.len() as u32,
         crc: crc32fast::hash(resumed_bytes),
@@ -527,7 +528,7 @@ async fn zero_display_totals_do_not_skip_real_done_range_validation() {
     std::fs::write(allocation.path.join(".runner-file-1.part"), b"x").unwrap();
     let mut job = pending_job(1, FileId(1));
     job.status = JobStatus::Paused;
-    job.files[0].segments[0].state = SegmentState::Done {
+    job.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: 1,
         crc: crc32fast::hash(b"y"),
@@ -673,4 +674,340 @@ async fn failed_journal_checkpoint_retains_fence_and_backs_off_until_storage_rec
         "only the actual durable checkpoint releases the fence"
     );
     owner.drain_shutdown_results(&mut messages).await;
+}
+
+/// Hold the ordered lane on a request of its own until the sender fires.
+async fn block_lane(owner: &mut Owner) -> std::sync::mpsc::Sender<()> {
+    let (release, gate) = std::sync::mpsc::channel();
+    let (entered, started) = oneshot::channel();
+    owner.io_then(
+        move || {
+            entered.send(()).unwrap();
+            gate.recv().unwrap();
+            Ok(())
+        },
+        |_, result| result.unwrap(),
+    );
+    started.await.unwrap();
+    release
+}
+
+fn large_queue(owner: &mut Owner, jobs: u32, segments: u32) {
+    for id in 1..=jobs {
+        let mut job = pending_job(id, FileId(id));
+        job.status = JobStatus::Paused;
+        job.files[0].segments = (1..=segments)
+            .map(|number| nzbd_types::Segment {
+                message_id: format!("{id:08}.{number:08}.part@news.example.invalid").into(),
+                number,
+                size: 1,
+                state: SegmentState::Pending,
+            })
+            .collect();
+        recompute_job_totals(&mut job);
+        owner.state.jobs.push(job);
+    }
+}
+
+/// Field report 2027-01-01: a 4.5-million-segment queue copied itself into
+/// the lane once per pending save, filled a 30 GiB host and was OOM-killed 123
+/// times in a day. The lane's 256 slots bound requests, not the bytes in them.
+#[tokio::test]
+async fn saves_waiting_for_a_slow_disk_do_not_each_hold_a_copy_of_the_queue() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut owner, _adapter, mut messages) = owner_fixture(&temp);
+    pump_idle(&mut owner, &mut messages).await;
+    let before = crate::alloc_probe::net_bytes();
+    large_queue(&mut owner, 8, 5_000);
+    let queue = crate::alloc_probe::net_bytes() - before;
+
+    let release = block_lane(&mut owner).await;
+    let (done, results) = std::sync::mpsc::channel();
+    let before = crate::alloc_probe::net_bytes();
+    for priority in 1..=64 {
+        owner.state.jobs[0].priority = priority;
+        let done = done.clone();
+        owner.persist_then(move |_, ok| done.send(ok).unwrap());
+    }
+    let held = crate::alloc_probe::net_bytes() - before;
+    assert!(
+        held < queue / 50,
+        "64 pending saves hold {held} bytes; the queue is {queue}"
+    );
+
+    release.send(()).unwrap();
+    pump_idle(&mut owner, &mut messages).await;
+    assert_eq!(results.try_iter().collect::<Vec<_>>(), vec![true; 64]);
+    let saved = SnapshotStore::open(&owner.state_dir)
+        .unwrap()
+        .load()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved.jobs[0].priority, 64,
+        "every acknowledged change is durable"
+    );
+    owner.drain_shutdown_results(&mut messages).await;
+}
+
+/// Article records are nearly all of a large queue. Saving it, remembering what
+/// was saved and changing it meanwhile must not copy more than the changed file.
+#[tokio::test]
+async fn a_large_queue_is_held_once_through_repeated_saves() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut owner, _adapter, mut messages) = owner_fixture(&temp);
+    pump_idle(&mut owner, &mut messages).await;
+    let live = crate::alloc_probe::net_bytes;
+    let before = live();
+    large_queue(&mut owner, 40, 1_000);
+    let queue = live() - before;
+
+    let before = live();
+    let captured = owner.state.to_doc();
+    let rows = owner.state.jobs.clone();
+    let copies = live() - before;
+    assert!(copies < queue / 50, "copies: {copies} of {queue} bytes");
+    drop(rows);
+
+    let mut encoder = nzbd_state::SnapshotEncoder::default();
+    let before = live();
+    let encoded = encoder.encode(captured).unwrap();
+    let kept = live() - before - encoded.capacity() as isize;
+    let limit = encoded.len() as isize * 2 + queue / 50;
+    assert!(
+        kept < limit,
+        "the encoder keeps {kept} bytes of a {queue} byte queue, over {limit}"
+    );
+
+    // Progress during a save unshares one file, then shares again.
+    let captured = owner.state.to_doc();
+    let article = SegRef {
+        job: JobId(7),
+        file: FileId(7),
+        seg_number: 500,
+    };
+    let before = live();
+    assert!(owner.state.set_segment_state(article, SegmentState::Failed));
+    let unshared = live() - before;
+    assert!(
+        unshared < queue / 40 + queue / 50,
+        "one changed article copied {unshared} of {queue} bytes"
+    );
+    assert_eq!(
+        captured.jobs[6].files[0].segments[499].state,
+        SegmentState::Pending,
+        "a captured document never changes"
+    );
+    encoder.encode(captured).unwrap();
+    assert_eq!(encoder.stats().reused_jobs, 40);
+    let expected = serde_json::to_vec(&owner.state.to_doc()).unwrap();
+    let encoded = encoder.encode(owner.state.to_doc()).unwrap();
+    assert_eq!(encoder.stats().encoded_jobs, 1);
+    assert_eq!(
+        SnapshotStore::decode_json_bytes(&encoded).unwrap().as_ref(),
+        expected
+    );
+    let after = live();
+    for priority in 1..=50 {
+        owner.state.jobs[0].priority = priority;
+        encoder.encode(owner.state.to_doc()).unwrap();
+    }
+    let grown = live() - after;
+    assert!(grown < queue / 50, "50 more saves kept {grown} bytes");
+    owner.drain_shutdown_results(&mut messages).await;
+}
+
+/// A hold release needs one row. Recovery runs eight at once every few
+/// seconds, and each used to copy the whole queue to find its own.
+#[tokio::test]
+async fn looking_up_one_job_does_not_copy_the_queue() {
+    let temp = tempfile::tempdir().unwrap();
+    let state_dir = temp.path().join("state");
+    let one_copy = {
+        let (mut owner, _adapter, mut messages) = owner_fixture(&temp);
+        pump_idle(&mut owner, &mut messages).await;
+        large_queue(&mut owner, 32, 1_000);
+        let before = crate::alloc_probe::net_bytes();
+        let copy = owner.state.to_doc();
+        let one_copy = crate::alloc_probe::net_bytes() - before;
+        SnapshotStore::open(&state_dir)
+            .unwrap()
+            .save(&copy)
+            .unwrap();
+        owner.drain_shutdown_results(&mut messages).await;
+        owner.artifacts.close().unwrap();
+        one_copy
+    };
+    // This runtime has one thread, so it also counts what the owner copies.
+    let engine = crate::Engine::spawn(crate::EngineConfig::single_node(
+        Vec::new(),
+        state_dir,
+        temp.path().join("dest"),
+        Tuning::default(),
+        None,
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = crate::alloc_probe::reset_peak();
+    let mut releases = tokio::task::JoinSet::new();
+    for id in 1..=8 {
+        let engine = engine.clone();
+        releases.spawn(async move {
+            engine
+                .release_hold(JobId(id), "stale".into(), crate::RetryBy::Recovery)
+                .await
+        });
+    }
+    while let Some(result) = releases.join_next().await {
+        assert!(result.unwrap().unwrap().is_err(), "these jobs are not held");
+    }
+    assert!(engine.queue_job_metadata(JobId(9)).await.unwrap().is_some());
+    assert!(engine
+        .queue_job_metadata(JobId(99))
+        .await
+        .unwrap()
+        .is_none());
+    let peak = crate::alloc_probe::peak_bytes() - before;
+    // One background save may coincide; eight copies may not.
+    assert!(
+        peak < one_copy * 2,
+        "eight lookups peaked at {peak} bytes; one queue copy is {one_copy}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_shared_save_refuses_every_waiter_and_later_saves_recover() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut owner, _adapter, mut messages) = owner_fixture(&temp);
+    pump_idle(&mut owner, &mut messages).await;
+    large_queue(&mut owner, 1, 1);
+    let blocked = owner.state_dir.join("queue.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    let release = block_lane(&mut owner).await;
+    let (done, results) = std::sync::mpsc::channel();
+    for name in ["first", "second", "third"] {
+        let done = done.clone();
+        owner.persist_then(move |_, ok| done.send((name, ok)).unwrap());
+    }
+    release.send(()).unwrap();
+    pump_idle(&mut owner, &mut messages).await;
+    assert_eq!(
+        results.try_iter().collect::<Vec<_>>(),
+        vec![("first", false), ("second", false), ("third", false)]
+    );
+    assert!(owner.dirty, "an unsaved change stays scheduled");
+    std::fs::remove_dir(blocked).unwrap();
+    owner.persist_then(move |_, ok| done.send(("later", ok)).unwrap());
+    pump_idle(&mut owner, &mut messages).await;
+    assert_eq!(
+        results.try_iter().collect::<Vec<_>>(),
+        vec![("later", true)]
+    );
+    owner.drain_shutdown_results(&mut messages).await;
+}
+
+#[tokio::test]
+async fn saves_requested_by_a_completed_save_share_the_next_capture() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut owner, _adapter, mut messages) = owner_fixture(&temp);
+    pump_idle(&mut owner, &mut messages).await;
+    large_queue(&mut owner, 1, 1);
+    let release = block_lane(&mut owner).await;
+    let (done, results) = std::sync::mpsc::channel();
+    for step in 1..=3 {
+        let done = done.clone();
+        owner.persist_then(move |owner, ok| {
+            assert!(ok);
+            owner.state.jobs[0].priority += step;
+            owner.persist_then(move |_, ok| done.send(ok).unwrap());
+        });
+    }
+    release.send(()).unwrap();
+    // Shutdown must not pass while a requested save is still waiting.
+    owner.drain_shutdown_results(&mut messages).await;
+    assert_eq!(results.try_iter().collect::<Vec<_>>(), vec![true; 3]);
+    let saved = SnapshotStore::open(&owner.state_dir)
+        .unwrap()
+        .load()
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.jobs[0].priority, 6);
+}
+
+/// Losing authority must not turn a promise about the shared queue into an
+/// acknowledgement of a worker's private store.
+#[tokio::test]
+async fn a_waiting_authority_save_is_refused_after_authority_is_lost() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut owner, _adapter, mut messages) = owner_fixture(&temp);
+    pump_idle(&mut owner, &mut messages).await;
+    large_queue(&mut owner, 1, 1);
+    let release = block_lane(&mut owner).await;
+    let (done, results) = std::sync::mpsc::channel();
+    for _ in 0..2 {
+        let done = done.clone();
+        owner.persist_then(move |_, ok| done.send(ok).unwrap());
+    }
+    owner.persist = false;
+    owner.worker_mode = true;
+    release.send(()).unwrap();
+    pump_idle(&mut owner, &mut messages).await;
+    // The first was already captured for the shared queue and did land there.
+    assert_eq!(results.try_iter().collect::<Vec<_>>(), vec![true, false]);
+    owner.drain_shutdown_results(&mut messages).await;
+}
+
+/// An adoption loads the shared queue on the same lane. It used to run behind
+/// every requested removal; one still waiting for its save must not be passed.
+#[tokio::test]
+async fn authority_adoption_waits_for_removals_that_are_not_saved_yet() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut owner, _adapter, mut messages) = owner_fixture(&temp);
+    pump_idle(&mut owner, &mut messages).await;
+    large_queue(&mut owner, 3, 1);
+    owner.persist = false;
+    owner.worker_mode = true;
+    owner.persist_guard = Some(Arc::new(|| true));
+    let release = block_lane(&mut owner).await;
+    assert!(owner.remove_job_silent(JobId(1)));
+    assert!(owner.remove_job_silent(JobId(2)));
+    assert!(!owner.snapshot_waiters.is_empty());
+    let (done, results) = std::sync::mpsc::channel();
+    owner.adopt_authority_then(move |owner, result| {
+        done.send((result.is_ok(), owner.retiring_writers.is_empty()))
+            .unwrap();
+    });
+    release.send(()).unwrap();
+    pump_idle(&mut owner, &mut messages).await;
+    assert_eq!(results.try_iter().collect::<Vec<_>>(), vec![(true, true)]);
+    owner.drain_shutdown_results(&mut messages).await;
+}
+
+#[tokio::test]
+async fn a_dead_lane_refuses_saves_instead_of_parking_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut owner, _adapter, mut messages) = owner_fixture(&temp);
+    pump_idle(&mut owner, &mut messages).await;
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    owner.io_then(
+        move || -> Result<(), nzbd_state::StateError> {
+            gate.recv().unwrap();
+            panic!("simulated lane death");
+        },
+        |_, _| {},
+    );
+    let (done, results) = std::sync::mpsc::channel();
+    for name in ["queued", "waiting"] {
+        let done = done.clone();
+        owner.persist_then(move |_, ok| done.send((name, ok)).unwrap());
+    }
+    release.send(()).unwrap();
+    let lane = owner.persistence.thread.take().unwrap();
+    assert!(lane.join().is_err());
+    owner.persist_then(move |_, ok| done.send(("later", ok)).unwrap());
+    assert_eq!(
+        results.try_iter().collect::<Vec<_>>(),
+        vec![("waiting", false), ("later", false)]
+    );
 }

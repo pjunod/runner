@@ -202,7 +202,7 @@ impl Owner {
                 delete_data: false,
                 content_path: record.content_path.clone(),
                 files: record.files.clone(),
-                allowed_roots: self.torrent_payload_roots.clone(),
+                allowed_roots: self.allowed_torrent_roots(),
             };
             if !self.prepare_hold_job_until(
                 id,
@@ -286,7 +286,7 @@ impl Owner {
             delete_data: false,
             content_path: torrent.content_path.clone(),
             files: torrent.files.clone(),
-            allowed_roots: self.torrent_payload_roots.clone(),
+            allowed_roots: self.allowed_torrent_roots(),
         };
         if !self.prepare_hold_job_until(
             id,

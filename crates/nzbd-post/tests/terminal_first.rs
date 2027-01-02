@@ -104,7 +104,7 @@ async fn admitted_job(
             Some(bytes) => {
                 file.finalized = true;
                 file.crc32 = Some(crc(bytes));
-                file.segments[0].state = SegmentState::Done {
+                file.segments.make_mut()[0].state = SegmentState::Done {
                     offset: 0,
                     len: bytes.len() as u32,
                     crc: crc(bytes),
@@ -112,7 +112,7 @@ async fn admitted_job(
                 job.params
                     .push((format!("*File:size:{}", file.id.0), bytes.len().to_string()));
             }
-            None => file.segments[0].state = SegmentState::Failed,
+            None => file.segments.make_mut()[0].state = SegmentState::Failed,
         }
     }
     engine.import_job(job, false, false).await.unwrap();
@@ -1096,7 +1096,7 @@ async fn partial_torrent_is_io_with_salvage_pending() {
     let mut row = export(&engine, job_id).await.unwrap();
     row.kind = nzbd_types::JobKind::Torrent;
     for file in &mut row.files {
-        file.segments.clear(); // torrent files carry no articles
+        file.segments = Default::default(); // torrent files carry no articles
     }
     engine.import_job(row, false, false).await.unwrap();
     assert!(engine

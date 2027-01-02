@@ -281,6 +281,13 @@ takes every connection until it has no segments left to hand out. Raising
 it splits the connection pool evenly between that many jobs; priority
 still decides *which* jobs are in the set, this decides how many.
 
+A finished download whose repair needs more PAR2 files fetches them outside
+this limit and ahead of the regular jobs. It is part of post-processing and
+gives up after `par_fetch_timeout_secs`, so it does not wait behind a long
+download. Pausing and quotas stop these fetches like any other. The
+timeout stops with them, and other jobs can use the post-processing slot until
+fetching resumes.
+
 It does not make anything faster. The same connections move the same
 bytes either way; they simply arrive spread across several jobs instead
 of completing one at a time, so the first job finishes later and the last
@@ -411,7 +418,8 @@ failed_dir = "/data/usenet/failed"   # where "park" puts them; defaults to
 tool_timeout_secs = 3600
 script_timeout_secs = 3600
 par_fetch_timeout_secs = 600   # wait for delayed par files during repair;
-                               # verification time does not count
+                               # verification time does not count, nor does
+                               # time paused or over quota
 hold_deadline_secs = 86400     # how long an environmental hold (storage down,
                                # disk full, quota, missing tool, mount gone…)
                                # may last before the job fails `hold_expired`

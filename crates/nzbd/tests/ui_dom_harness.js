@@ -1989,6 +1989,17 @@ const models = (jobs) => jobs.map((j, i) => T.rowModel(j, { idx: i, count: jobs.
                       "unpack", "cleanup", "move", "post_unpack_rename", "script", "publication_verify"])
       ok(keys.has(T.sectionOf(post(st))), "section exists for stage " + st);
 
+    // Work in progress comes first: a backlog waiting for a slot must not
+    // push the jobs being worked on down the page.
+    const jobs0 = T.store.jobs, loaded0 = T.store.jobsLoaded;
+    T.store.jobsLoaded = true;
+    T.store.jobs = [job(1, { status: "queued" }), job(2, { status: "post_queued" }),
+      job(3, { status: "failed" }), { ...post("move"), id: 4 }, job(5, { status: "downloading" })];
+    eq(T.queueModels().filter(m => m.kind === "section").map(m => m.section).join(" "),
+      "downloading moving attention post_queued waiting",
+      "both waiting sections come after everything else");
+    T.store.jobs = jobs0; T.store.jobsLoaded = loaded0;
+
     // Only the download queue keeps its move controls: off it, the arrows
     // would be attached to nothing.
     ok(T.ORDERED.has("waiting"), "waiting jobs can be reordered");

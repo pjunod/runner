@@ -122,7 +122,7 @@ async fn completed_job(engine: &EngineHandle, name: &str) -> (JobId, PathBuf) {
         file.subject = name.into();
         file.finalized = true;
         file.crc32 = Some(crc(bytes));
-        file.segments[0].state = SegmentState::Done {
+        file.segments.make_mut()[0].state = SegmentState::Done {
             offset: 0,
             len: bytes.len() as u32,
             crc: crc(bytes),

@@ -1017,7 +1017,11 @@ fn adapter_rejects_existing_payload_path_type_conflicts() {
     let single_root = tempfile::tempdir().unwrap();
     std::fs::create_dir(single_root.path().join("payload.bin")).unwrap();
     assert!(matches!(
-        validate_existing_filesystem_paths(&v1_metainfo(b"payload.bin"), single_root.path()),
+        validate_existing_filesystem_paths(
+            &v1_metainfo(b"payload.bin"),
+            single_root.path(),
+            PayloadLayout::SharedRoot
+        ),
         Err(TorrentError::ExistingPathType(
             "a payload leaf is not a regular file"
         ))
@@ -1032,7 +1036,7 @@ fn adapter_rejects_existing_payload_path_type_conflicts() {
         None,
     ));
     assert!(matches!(
-        validate_existing_filesystem_paths(&nested, multi_root.path()),
+        validate_existing_filesystem_paths(&nested, multi_root.path(), PayloadLayout::SharedRoot),
         Err(TorrentError::ExistingPathType(
             "a payload prefix is not a directory"
         ))
@@ -1042,7 +1046,8 @@ fn adapter_rejects_existing_payload_path_type_conflicts() {
     std::fs::write(resumable_root.path().join("payload.bin"), [0]).unwrap();
     assert!(validate_existing_filesystem_paths(
         &v1_metainfo(b"payload.bin"),
-        resumable_root.path()
+        resumable_root.path(),
+        PayloadLayout::SharedRoot
     )
     .is_ok());
 }
@@ -1254,7 +1259,7 @@ fn proxy_urls_name_syntax_authority_and_credential_character_failures() {
 fn existing_path_preflight_reports_parse_and_root_name_failures() {
     let root = tempfile::tempdir().unwrap();
     assert!(matches!(
-        validate_existing_filesystem_paths(b"not bencode", root.path()),
+        validate_existing_filesystem_paths(b"not bencode", root.path(), PayloadLayout::SharedRoot),
         Err(TorrentError::Engine(_))
     ));
 
@@ -1265,7 +1270,7 @@ fn existing_path_preflight_reports_parse_and_root_name_failures() {
         None,
     ));
     assert!(matches!(
-        validate_existing_filesystem_paths(&non_utf8_root, root.path()),
+        validate_existing_filesystem_paths(&non_utf8_root, root.path(), PayloadLayout::SharedRoot),
         Err(TorrentError::UnsafeMetainfoPath(
             "path components must contain valid UTF-8"
         ))
@@ -1284,13 +1289,23 @@ fn existing_path_preflight_stops_at_a_missing_prefix_and_walks_existing_ones() {
     // A missing multi-file root proves no deeper existing symlink can exist,
     // so the walk stops before touching any component below it.
     let missing_root = tempfile::tempdir().unwrap();
-    assert!(validate_existing_filesystem_paths(&nested, missing_root.path()).is_ok());
+    assert!(validate_existing_filesystem_paths(
+        &nested,
+        missing_root.path(),
+        PayloadLayout::SharedRoot
+    )
+    .is_ok());
 
     // When the root and the intermediate directory both exist the walk keeps
     // checking each interior component as a directory and the leaf as a file.
     let existing_root = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(existing_root.path().join("release").join("sub")).unwrap();
-    assert!(validate_existing_filesystem_paths(&nested, existing_root.path()).is_ok());
+    assert!(validate_existing_filesystem_paths(
+        &nested,
+        existing_root.path(),
+        PayloadLayout::SharedRoot
+    )
+    .is_ok());
 
     // The leaf keeps its own type check once every prefix already exists.
     std::fs::create_dir(
@@ -1302,7 +1317,11 @@ fn existing_path_preflight_stops_at_a_missing_prefix_and_walks_existing_ones() {
     )
     .unwrap();
     assert!(matches!(
-        validate_existing_filesystem_paths(&nested, existing_root.path()),
+        validate_existing_filesystem_paths(
+            &nested,
+            existing_root.path(),
+            PayloadLayout::SharedRoot
+        ),
         Err(TorrentError::ExistingPathType(
             "a payload leaf is not a regular file"
         ))
@@ -1314,7 +1333,7 @@ fn existing_path_preflight_stops_at_a_missing_prefix_and_walks_existing_ones() {
     std::fs::create_dir(file_prefix.path().join("release")).unwrap();
     std::fs::write(file_prefix.path().join("release").join("sub"), [0]).unwrap();
     assert!(matches!(
-        validate_existing_filesystem_paths(&nested, file_prefix.path()),
+        validate_existing_filesystem_paths(&nested, file_prefix.path(), PayloadLayout::SharedRoot),
         Err(TorrentError::ExistingPathType(
             "a payload prefix is not a directory"
         ))
@@ -1447,7 +1466,7 @@ fn existing_path_preflight_rejects_components_the_engine_cannot_project() {
         None,
     ));
     assert!(matches!(
-        validate_existing_filesystem_paths(&separator, root.path()),
+        validate_existing_filesystem_paths(&separator, root.path(), PayloadLayout::SharedRoot),
         Err(TorrentError::UnsafeMetainfoPath(
             "components must be portable UTF-8 names without traversal or separators"
         ))
@@ -1460,7 +1479,7 @@ fn existing_path_preflight_rejects_components_the_engine_cannot_project() {
         None,
     ));
     assert!(matches!(
-        validate_existing_filesystem_paths(&traversal, root.path()),
+        validate_existing_filesystem_paths(&traversal, root.path(), PayloadLayout::SharedRoot),
         Err(TorrentError::UnsafeMetainfoPath(
             "components must be portable UTF-8 names without traversal or separators"
         ))
@@ -1493,7 +1512,7 @@ fn existing_path_preflight_fails_closed_on_an_unreadable_prefix() {
         // An unreadable prefix is not evidence that the payload path is absent,
         // so it must surface as an error rather than as a clean walk.
         assert!(matches!(
-            validate_existing_filesystem_paths(&nested, root.path()),
+            validate_existing_filesystem_paths(&nested, root.path(), PayloadLayout::SharedRoot),
             Err(TorrentError::Engine(_))
         ));
     }

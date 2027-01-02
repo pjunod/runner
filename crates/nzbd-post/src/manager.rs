@@ -267,6 +267,9 @@ pub struct PpCtx {
     pub(crate) repair_observer: Option<crate::attempt::RepairObserver>,
     pub cancel: CancellationToken,
     pub workers: TaskTracker,
+    /// The local slot this attempt occupies. `None` where the caller accounts
+    /// for slots itself, as a cluster worker does.
+    pub slot: Option<Arc<crate::attempt::PostSlot>>,
     pub tag: String,
     pub commit_ok: Arc<dyn Fn() -> bool + Send + Sync>,
     /// Remote cluster attempts publish history only after the replicated
@@ -286,6 +289,7 @@ impl Default for PpCtx {
             repair_observer: None,
             cancel: CancellationToken::new(),
             workers: TaskTracker::new(),
+            slot: None,
             tag: "local".into(),
             commit_ok: Arc::new(|| true),
             publish_history: true,
@@ -2428,13 +2432,13 @@ fn spawn_job(
             running = wait_post_running(&base_engine, &task_cancel) => running,
         };
         let permit = if running {
-            acquire_admitted_permit(sem, global_cancel.clone(), task_cancel.clone(), gate, job)
+            acquire_admitted_permit(sem.clone(), global_cancel.clone(), task_cancel.clone(), gate, job)
                 .await
         } else {
             None
         };
         if let Some(permit) = permit {
-            let _permit = permit;
+            let slot = crate::attempt::PostSlot::new(sem, permit);
             // Queue status and placement alone do not authorize reading or
             // modifying recovered inputs. Acquire owner evidence at this common
             // entry point, after waiting for capacity and before pipeline I/O.
@@ -2457,6 +2461,7 @@ fn spawn_job(
             let admission_cancel=admission.cancellation.clone();
             let ctx = PpCtx {
                 cancel: task_cancel.child_token(),
+                slot: Some(slot),
                 commit_ok: Arc::new({ let global = global_cancel.clone(); let task = task_cancel.clone(); let admission=admission_cancel.clone(); move || !global.is_cancelled() && !task.is_cancelled() && !admission.is_cancelled() }),
                 ..PpCtx::default()
             };
@@ -2595,6 +2600,11 @@ async fn acquire_admitted_permit(
     Some(permit)
 }
 
+/// The restart drain is process-wide, so tests that set it or depend on it
+/// being off take turns.
+#[cfg(test)]
+static RESTART_DRAIN_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod post_pause_tests {
     use super::*;
@@ -2652,7 +2662,8 @@ mod post_pause_tests {
                         len: bytes.len() as u32,
                         crc: crc32fast::hash(bytes),
                     },
-                }],
+                }]
+                .into(),
             }],
             totals: Default::default(),
             status: JobStatus::Completed,
@@ -2793,6 +2804,7 @@ mod post_pause_tests {
         let cfg = plain_cfg();
         let cancel = CancellationToken::new();
         let mut stages = Stages::new(&engine, JobId(41), "job".into(), &cfg, cancel.clone());
+        let _drain = RESTART_DRAIN_TEST.lock().await;
         nzbd_engine::set_restart_drain(true);
         stages.enter(PostStage::ParVerify).await.unwrap();
         let next = stages.enter(PostStage::ParRepair);
@@ -3085,7 +3097,8 @@ mod admission_tests {
                         len: bytes.len() as u32,
                         crc: crc32fast::hash(bytes),
                     },
-                }],
+                }]
+                .into(),
             }],
             totals: Default::default(),
             status: JobStatus::Completed,
@@ -3353,6 +3366,9 @@ impl<'a> Stages<'a> {
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
                 }
+            }
+            if let Some(control) = crate::attempt::current() {
+                control.retake_slot().await?;
             }
             tracing::info!(job = self.job.0, next = ?stage, "restart drain ended; continuing");
         }
@@ -7365,15 +7381,13 @@ async fn fetch_first_par_set(
         if freed == 0 {
             return Ok(Vec::new());
         }
-        let waiting = tokio::time::Instant::now();
-        if !wait_par_files(engine, job_id, budget).await {
+        if !wait_par_files(engine, job_id, &mut budget).await? {
             tracing::warn!(
                 job = job_id.0,
                 "no delayed PAR2 file arrived within the fetch budget"
             );
             return Ok(Vec::new());
         }
-        budget = budget.saturating_sub(waiting.elapsed());
         let root = dir.to_path_buf();
         let (sets, rejected) = control
             .blocking(move |_| par2::load_recovery_sets(&root))
@@ -7533,12 +7547,10 @@ async fn repair_isolated_loop(
         if freed == 0 {
             break;
         }
-        let waiting = tokio::time::Instant::now();
-        if !wait_par_files(engine, job_id, fetch_budget).await {
+        if !wait_par_files(engine, job_id, &mut fetch_budget).await? {
             last_reason = "recovery files did not arrive within the fetch budget".into();
             break;
         }
-        fetch_budget = fetch_budget.saturating_sub(waiting.elapsed());
         #[cfg(test)]
         {
             fetched_batches += 1;
@@ -7808,33 +7820,82 @@ async fn par2_block_size(main: &Path) -> Option<u64> {
 }
 
 /// Wait until every non-paused par2 file of the job is terminal again
-/// (the freshly unpaused vol files finished downloading).
-async fn wait_par_files(engine: &EngineHandle, job_id: JobId, timeout: Duration) -> bool {
-    let deadline = tokio::time::Instant::now() + timeout;
+/// (the freshly unpaused vol files finished downloading), or until `budget`
+/// is spent. Time in which the queue may not fetch them is not spent. The
+/// wait then lasts as long as the pause, so the job gives up its slot for
+/// other jobs and takes one again before it continues.
+async fn wait_par_files(
+    engine: &EngineHandle,
+    job_id: JobId,
+    budget: &mut Duration,
+) -> Result<bool, PostError> {
+    let arrived = poll_par_files(engine, job_id, budget, || engine.export_job(job_id)).await?;
+    if let Some(control) = crate::attempt::current() {
+        control.retake_slot().await?;
+    }
+    Ok(arrived)
+}
+
+async fn poll_par_files<F, Fut>(
+    engine: &EngineHandle,
+    job_id: JobId,
+    budget: &mut Duration,
+    mut read: F,
+) -> Result<bool, PostError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<Job>, nzbd_engine::EngineError>>,
+{
+    let mut seen = tokio::time::Instant::now();
+    let mut was_suspended = false;
     loop {
-        if tokio::time::Instant::now() > deadline {
-            return false;
-        }
-        match engine.export_job(job_id).await {
+        crate::attempt::checkpoint().map_err(PostError::Io)?;
+        let suspended = match read().await {
             Ok(Some(job)) => {
                 let pending = job
                     .files
                     .iter()
                     .any(|f| f.is_par2 && !f.paused && !f.is_terminal());
-                if !pending {
-                    // Give writers a beat to finalize renames.
-                    let all_finalized = job
+                // Give writers a beat to finalize renames.
+                if !pending
+                    && job
                         .files
                         .iter()
                         .filter(|f| f.is_par2 && !f.paused && f.has_any_done())
-                        .all(|f| f.finalized);
-                    if all_finalized {
-                        return true;
-                    }
+                        .all(|f| f.finalized)
+                {
+                    return Ok(true);
+                }
+                pending && nzbd_engine::queue::fetching_suspended(&job, &engine.snapshot())
+            }
+            Ok(None) | Err(nzbd_engine::EngineError::Closed) => return Ok(false),
+            // No answer yet says nothing about the files: the owner defers
+            // this read while it saves a pause or resume of the job.
+            Err(error) => {
+                tracing::debug!(job = job_id.0, %error, "repair fetch state not readable yet");
+                false
+            }
+        };
+        let now = tokio::time::Instant::now();
+        if suspended {
+            if !was_suspended {
+                tracing::info!(
+                    job = job_id.0,
+                    remaining_secs = budget.as_secs(),
+                    "repair waits for paused downloads to resume; its time limit is stopped"
+                );
+                if let Some(control) = crate::attempt::current() {
+                    control.yield_slot();
                 }
             }
-            _ => return false,
+        } else {
+            *budget = budget.saturating_sub(now - seen);
+            if budget.is_zero() {
+                return Ok(false);
+            }
         }
+        was_suspended = suspended;
+        seen = now;
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
@@ -8476,7 +8537,8 @@ mod decision_tests {
                 len: bytes.len() as u32,
                 crc: crc32fast::hash(bytes),
             },
-        }];
+        }]
+        .into();
         assert_eq!(
             verified_direct_payload_paths(
                 &job(vec![direct.clone()], vec![]),
@@ -8499,7 +8561,7 @@ mod decision_tests {
         .is_empty());
 
         let mut incomplete = file(2, "episode.bin", Some(crc32fast::hash(bytes)));
-        incomplete.segments.clear();
+        incomplete.segments = Default::default();
         assert!(verified_direct_payload_paths(
             &job(vec![incomplete], vec![]),
             &source,
@@ -8730,14 +8792,16 @@ mod decision_tests {
                 len: good.len() as u32,
                 crc: crc32fast::hash(good),
             },
-        }];
+        }]
+        .into();
         let mut bad_file = file(2, "episode-02.rar", None);
         bad_file.segments = vec![Segment {
             message_id: "missing".into(),
             number: 1,
             size: 20,
             state: SegmentState::Failed,
-        }];
+        }]
+        .into();
         let mut continuation_file = file(3, "episode-02.r00", Some(crc32fast::hash(continuation)));
         continuation_file.segments = vec![Segment {
             message_id: "continuation".into(),
@@ -8748,7 +8812,8 @@ mod decision_tests {
                 len: continuation.len() as u32,
                 crc: crc32fast::hash(continuation),
             },
-        }];
+        }]
+        .into();
         let mut request = job(
             vec![good_file, bad_file, continuation_file],
             vec![("monarr-transfer".into(), "failed-pack-token".into())],
@@ -8824,14 +8889,16 @@ mod decision_tests {
                 len: good_bytes.len() as u32,
                 crc: crc32fast::hash(good_bytes),
             },
-        }];
+        }]
+        .into();
         let mut incomplete = file(2, "episode-02.mkv", None);
         incomplete.segments = vec![Segment {
             message_id: "missing-episode".into(),
             number: 1,
             size: 100,
             state: SegmentState::Failed,
-        }];
+        }]
+        .into();
         let mut request = job(
             vec![good, incomplete],
             vec![
@@ -8944,14 +9011,16 @@ mod decision_tests {
                 len: archive_bytes.len() as u32,
                 crc: crc32fast::hash(&archive_bytes),
             },
-        }];
+        }]
+        .into();
         let mut incomplete_archive = file(2, "episode-02.rar", None);
         incomplete_archive.segments = vec![Segment {
             message_id: "missing-rar".into(),
             number: 1,
             size: 20,
             state: SegmentState::Failed,
-        }];
+        }]
+        .into();
         let mut request = job(
             vec![complete_archive, incomplete_archive],
             vec![("monarr-transfer".into(), "failed-archive-token".into())],
@@ -9034,7 +9103,8 @@ mod decision_tests {
                 len: bytes.len() as u32,
                 crc: crc32fast::hash(bytes),
             },
-        }];
+        }]
+        .into();
         let request = job(vec![archive], vec![]);
         let fake = temp.path().join("fake-7z");
         std::fs::write(&fake, "#!/bin/sh\necho 'Input/output error' >&2\nexit 2\n").unwrap();
@@ -9170,14 +9240,16 @@ mod decision_tests {
                 len: good.len() as u32,
                 crc: crc32fast::hash(&good),
             },
-        }];
+        }]
+        .into();
         let mut damaged_file = file(2, "episode-02.mkv", None);
         damaged_file.segments = vec![Segment {
             message_id: "failed".into(),
             number: 1,
             size: damaged_original.len() as u32,
             state: SegmentState::Failed,
-        }];
+        }]
+        .into();
         let mut request = job(
             vec![good_file, damaged_file],
             vec![("monarr-transfer".into(), "failed-par-token".into())],
@@ -9331,21 +9403,24 @@ mod decision_tests {
                 len: good.len() as u32,
                 crc: crc32fast::hash(&good),
             },
-        }];
+        }]
+        .into();
         let mut bad_file = file(2, "episode-02.mkv", None);
         bad_file.segments = vec![Segment {
             message_id: "failed".into(),
             number: 1,
             size: damaged_original.len() as u32,
             state: SegmentState::Failed,
-        }];
+        }]
+        .into();
         let mut intact_file = file(3, "episode-03.mkv", None);
         intact_file.segments = vec![Segment {
             message_id: "failed-but-intact-bytes".into(),
             number: 1,
             size: intact_partial.len() as u32,
             state: SegmentState::Failed,
-        }];
+        }]
+        .into();
         let mut request = job(
             vec![good_file, bad_file, intact_file],
             vec![("monarr-transfer".into(), "mixed-token".into())],
@@ -9558,7 +9633,7 @@ mod decision_tests {
             paused: false,
             groups: vec![],
             date: None,
-            segments: vec![],
+            segments: Default::default(),
             crc32,
             finalized: true,
         }
@@ -9802,7 +9877,8 @@ mod decision_tests {
                     len: bytes.len() as u32,
                     crc: crc32fast::hash(&bytes),
                 },
-            }];
+            }]
+            .into();
             files.push(entry);
         }
         let mut request = job(
@@ -10384,7 +10460,8 @@ mod decision_tests {
                 len: archive_bytes.len() as u32,
                 crc: crc32fast::hash(&archive_bytes),
             },
-        }];
+        }]
+        .into();
         let mut request = job(
             vec![archive],
             vec![
@@ -10507,14 +10584,16 @@ mod decision_tests {
                 len: archive_bytes.len() as u32,
                 crc: crc32fast::hash(&archive_bytes),
             },
-        }];
+        }]
+        .into();
         let mut incomplete = file(2, "incomplete.rar", None);
         incomplete.segments = vec![Segment {
             message_id: "failed".into(),
             number: 1,
             size: 100,
             state: SegmentState::Failed,
-        }];
+        }]
+        .into();
         let cause = "download health 0 did not meet the configured completion threshold";
         let mut request = job(
             vec![archive, incomplete],
@@ -11327,8 +11406,9 @@ mod decision_tests {
                     size,
                     state: SegmentState::Pending,
                 }]
+                .into()
             } else {
-                vec![]
+                Default::default()
             },
             crc32: None,
             finalized: !paused,
@@ -11401,7 +11481,7 @@ mod decision_tests {
                     if !entry.paused {
                         std::fs::write(feeder_dir.join(name), &data).unwrap();
                         entry.finalized = true;
-                        entry.segments[0].state = SegmentState::Done {
+                        entry.segments.make_mut()[0].state = SegmentState::Done {
                             offset: 0,
                             len: data.len() as u32,
                             crc: crc32fast::hash(&data),
@@ -11552,7 +11632,8 @@ mod decision_tests {
                 } else {
                     SegmentState::Failed
                 },
-            }],
+            }]
+            .into(),
             crc32: None,
             finalized: false,
         };
@@ -11593,7 +11674,7 @@ mod decision_tests {
                         let (_, data) = stored.iter().find(|(n, _)| *n == entry.filename).unwrap();
                         std::fs::write(served_dir.join(&entry.filename), data).unwrap();
                         entry.finalized = true;
-                        entry.segments[0].state = SegmentState::Done {
+                        entry.segments.make_mut()[0].state = SegmentState::Done {
                             offset: 0,
                             len: data.len() as u32,
                             crc: crc32fast::hash(data),
@@ -11636,6 +11717,128 @@ mod decision_tests {
         assert_eq!(result, PpFinal::Success);
         assert_eq!(std::fs::read(dir.join("payload.bin")).unwrap(), bytes);
         engine.end_post_admission(admission).await.unwrap();
+        engine.shutdown().await;
+    }
+    /// Repair gives up when the budget is spent, and the job's source can then
+    /// be deleted, so a pause must not spend it.
+    #[tokio::test]
+    async fn a_pause_does_not_spend_the_repair_fetch_budget() {
+        use nzbd_types::{Segment, SegmentState};
+        let temp = tempfile::tempdir().unwrap();
+        let engine = nzbd_engine::Engine::spawn(nzbd_engine::EngineConfig::single_node(
+            vec![],
+            temp.path().join("state"),
+            temp.path().join("processing"),
+            Default::default(),
+            None,
+        ))
+        .await
+        .unwrap();
+        let id = JobId(404);
+        let mut volume = file(1, "s.vol00+01.par2", None);
+        volume.is_par2 = true;
+        volume.finalized = false;
+        volume.segments = vec![Segment {
+            message_id: "1@fixture".into(),
+            number: 1,
+            size: 100,
+            state: SegmentState::Pending,
+        }]
+        .into();
+        let mut request = job(vec![volume], vec![]);
+        request.id = id;
+        request.status = JobStatus::Queued;
+        engine
+            .import_fixture_job(request, false, false)
+            .await
+            .unwrap();
+
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = sem.clone().acquire_owned().await.unwrap();
+        let ctx = PpCtx {
+            slot: Some(crate::attempt::PostSlot::new(sem.clone(), permit)),
+            ..Default::default()
+        };
+        let control = crate::attempt::AttemptControl::new(&engine, &ctx, id)
+            .await
+            .unwrap();
+        let _drain = super::RESTART_DRAIN_TEST.lock().await;
+        let full = Duration::from_millis(600);
+        for whole_queue in [true, false] {
+            if whole_queue {
+                engine.pause_all("test").await.unwrap();
+            } else {
+                assert!(engine.pause_job(id).await.unwrap());
+            }
+            let (waiting, attempt) = (engine.clone(), control.clone());
+            let mut wait = tokio::spawn(crate::attempt::CURRENT.scope(attempt, async move {
+                let mut budget = full;
+                let arrived = super::wait_par_files(&waiting, id, &mut budget).await;
+                (arrived, budget)
+            }));
+            let paused = tokio::time::timeout(full * 3, &mut wait).await;
+            assert!(paused.is_err(), "gave up while paused: {paused:?}");
+
+            // Another job may use the slot meanwhile, and keeps it until done.
+            let other = sem.clone().try_acquire_owned().expect("slot is free");
+            if whole_queue {
+                engine.resume_all("test").await.unwrap();
+            } else {
+                assert!(engine.resume_job(id).await.unwrap());
+            }
+            let running = tokio::time::timeout(full * 3, &mut wait).await;
+            assert!(running.is_err(), "continued without a slot: {running:?}");
+            drop(other);
+            let (arrived, budget) = tokio::time::timeout(full * 5, wait).await.unwrap().unwrap();
+            assert!(!arrived.unwrap(), "no server, so the files never arrive");
+            assert!(budget.is_zero(), "time in which it may fetch still counts");
+            assert_eq!(sem.available_permits(), 0, "the slot is held again");
+        }
+
+        // A restart waits for this repair, and the job in the slot waits for
+        // the restart: the repair must not wait for the slot.
+        control.yield_slot();
+        let _parked = sem.clone().try_acquire_owned().expect("slot is free");
+        assert!(tokio::time::timeout(full, control.retake_slot())
+            .await
+            .is_err());
+        nzbd_engine::set_restart_drain(true);
+        let retaken = tokio::time::timeout(full * 5, control.retake_slot()).await;
+        nzbd_engine::set_restart_drain(false);
+        retaken.expect("must not wait for the parked job").unwrap();
+        engine.shutdown().await;
+    }
+    /// The owner defers reads of a job while it saves a pause or resume of
+    /// it. That is not an answer about the files.
+    #[tokio::test]
+    async fn an_unreadable_moment_does_not_end_the_repair_fetch() {
+        let temp = tempfile::tempdir().unwrap();
+        let engine = nzbd_engine::Engine::spawn(nzbd_engine::EngineConfig::single_node(
+            vec![],
+            temp.path().join("state"),
+            temp.path().join("processing"),
+            Default::default(),
+            None,
+        ))
+        .await
+        .unwrap();
+        let mut volume = file(1, "s.vol00+01.par2", None);
+        volume.is_par2 = true;
+        volume.finalized = true;
+        let arrived = job(vec![volume], vec![]);
+        let mut reads = 0;
+        let mut budget = Duration::from_secs(30);
+        let result = super::poll_par_files(&engine, arrived.id, &mut budget, || {
+            reads += 1;
+            std::future::ready(match reads {
+                1 => Err(nzbd_engine::EngineError::Lifecycle("retry later".into())),
+                2 => Err(nzbd_engine::EngineError::Timeout("reading")),
+                _ => Ok(Some(arrived.clone())),
+            })
+        })
+        .await;
+        assert!(result.unwrap());
+        assert_eq!(reads, 3);
         engine.shutdown().await;
     }
     /// Renaming a finished file reads all of it. This runtime has one thread,
@@ -11903,7 +12106,8 @@ mod decision_tests {
                     len: bytes.len() as u32,
                     crc: crc32fast::hash(bytes),
                 },
-            }];
+            }]
+            .into();
             files.push(entry);
         }
         let request = job(files, Vec::new());
@@ -11964,7 +12168,8 @@ mod decision_tests {
                 len: bytes.len() as u32,
                 crc: crc32fast::hash(bytes),
             },
-        }];
+        }]
+        .into();
         let mut request = job(vec![media], vec![("*File:repair:11".into(), "1".into())]);
         assert!(
             verified_direct_payload_paths(&request, &source, &Default::default(), || Ok(()))
@@ -12015,7 +12220,8 @@ mod decision_tests {
                         len: bytes.len() as u32,
                         crc: crc32fast::hash(bytes),
                     },
-                }];
+                }]
+                .into();
                 media
             })
             .collect();
@@ -12030,7 +12236,8 @@ mod decision_tests {
                 len: opaque.len() as u32,
                 crc: crc32fast::hash(opaque),
             },
-        }];
+        }]
+        .into();
         files.push(unknown);
         let mut request = job(files, vec![("monarr-transfer".into(), "books".into())]);
         request.delivery_lifecycle = true;

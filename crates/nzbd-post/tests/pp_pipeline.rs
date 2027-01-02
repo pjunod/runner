@@ -228,7 +228,7 @@ fn file_entry(id: u32, name: &str, crc32: Option<u32>, is_par2: bool) -> FileEnt
         paused: false,
         groups: vec![],
         date: None,
-        segments: vec![],
+        segments: Default::default(),
         crc32,
         finalized: true,
     }
@@ -2278,7 +2278,7 @@ async fn failed_pack_salvages_verified_direct_media_and_excludes_invalid_archive
         file.finalized = true;
         file.crc32 = Some(crc(bytes));
         assert_eq!(file.segments.len(), 1);
-        file.segments[0].state = SegmentState::Done {
+        file.segments.make_mut()[0].state = SegmentState::Done {
             offset: 0,
             len: bytes.len() as u32,
             crc: crc(bytes),
@@ -2413,7 +2413,7 @@ async fn manager_salvages_verified_episode_from_failed_pack_before_history_retir
         file.subject = name.into();
         file.finalized = true;
         file.crc32 = Some(crc(bytes));
-        file.segments[0].state = SegmentState::Done {
+        file.segments.make_mut()[0].state = SegmentState::Done {
             offset: 0,
             len: bytes.len() as u32,
             crc: crc(bytes),

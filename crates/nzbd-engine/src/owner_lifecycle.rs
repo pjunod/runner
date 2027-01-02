@@ -79,6 +79,23 @@ impl Owner {
                     let _ = reply.send(ok);
                 });
             }
+            QueueCommand::RecordPayloadCreated {
+                job,
+                payload,
+                reply,
+            } => {
+                // Not a commit barrier: if a crash loses this, the files are
+                // kept, never deleted.
+                let torrent = (!self.persistence_fenced)
+                    .then(|| self.state.job_mut(job)?.torrent.as_mut())
+                    .flatten();
+                let recorded = torrent.is_some();
+                if let Some(torrent) = torrent {
+                    torrent.created_payload = Some(payload);
+                    self.dirty = true;
+                }
+                let _ = reply.send(recorded);
+            }
             QueueCommand::SyncManagedSeedKeep { donor, reply } => {
                 let _ = reply.send(self.sync_managed_seed_keep(donor));
             }
@@ -482,7 +499,7 @@ impl Owner {
                         paused: false,
                         groups: Vec::new(),
                         date: None,
-                        segments: Vec::new(),
+                        segments: Default::default(),
                         crc32: None,
                         finalized: true,
                     });

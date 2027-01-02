@@ -1189,8 +1189,12 @@ try {
      while the queue scrolls (wide screens; a phone keeps the space). */
   :root[data-layout="marquee"] .overview { margin: 0 0 16px; padding: 14px 20px; gap: 16px 32px;
     background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
-  @media (min-width: 840px) {
-    :root[data-layout="marquee"] .overview:not(.no-storage) { grid-template-columns: minmax(0, 1.1fr) minmax(300px, 1fr); }
+  /* The figures stay on one line. Their column is never narrower than they
+     need, storage takes the rest, and where both do not fit storage goes
+     underneath. The sparkline gives up its width before anything else. */
+  @media (min-width: 1360px) {
+    :root[data-layout="marquee"] .overview:not(.no-storage) { grid-template-columns: minmax(min-content, 1.1fr) minmax(300px, 1fr); }
+    :root[data-layout="marquee"] .overview .stats { align-self: center; }
   }
   /* Sticky only where the screen is tall enough to leave the queue most of
      it: a landscape phone or a short window scrolls the strip away. Sticky
@@ -1225,8 +1229,16 @@ try {
   :root[data-layout="marquee"] .transfer-pair .v { font-size: 16px; }
   :root[data-layout="marquee"] .storage-panel { padding: 0 0 0 24px; background: none; border: 0;
     border-left: 1px solid var(--line); border-radius: 0; box-shadow: none; }
+  @media (min-width: 840px) {
+    :root[data-layout="marquee"] .stats, :root[data-layout="marquee"] .overview.no-storage .stats { flex-wrap: nowrap; column-gap: 20px; }
+    :root[data-layout="marquee"] .stat { flex: none; white-space: nowrap; }
+    :root[data-layout="marquee"] .stat.rate-tile { flex: 0 1 auto; min-width: min-content; grid-template-columns: auto minmax(40px, 120px); }
+    :root[data-layout="marquee"] #spark { width: 100%; }
+    :root[data-layout="marquee"] .transfer-pair { gap: 20px; }
+  }
   :root[data-layout="marquee"] .storage-head b { font-size: 12px; letter-spacing: 0; text-transform: none; color: var(--ink2); }
-  @media (max-width: 839.98px) {
+  @media (max-width: 1359.98px) {
+    :root[data-layout="marquee"] .overview:not(.no-storage) { grid-template-columns: minmax(0, 1fr); }
     :root[data-layout="marquee"] .storage-panel { padding: 12px 0 0; border-left: 0; border-top: 1px solid var(--line); }
   }
 
@@ -2254,7 +2266,9 @@ function currentPostStage(j) {
 // The queue answers "what is this machine doing" before it answers "what is
 // next", so every job that is MOVING sits under a heading naming the thing
 // it is doing, and everything still waiting for a turn stays in one list in
-// the order you put it in.
+// the order you put it in. Both waiting sections come last, so a long wait
+// for a post-processing slot never pushes running work down the page. The
+// mobile app keeps the same order (mobile/src/queueSections.ts).
 //
 // The split is not cosmetic. Only jobs in the download queue contend for
 // position, so only they need `move up` / `move down` — a job three
@@ -2274,8 +2288,6 @@ const SECTIONS = [
     tip: "Retrieving the torrent source or metadata from peers." },
   { key: "checking", label: "Checking files",
     tip: "Verifying selected files against torrent piece hashes." },
-  { key: "post_queued", label: "Waiting to post-process",
-    tip: "Downloaded, waiting for a post-processing slot. Raise [post] strategy to run more at once." },
   { key: "renaming", label: "Renaming",
     tip: "Recovering real filenames from the par2 set or the archive headers." },
   { key: "verifying", label: "Checking integrity",
@@ -2298,6 +2310,8 @@ const SECTIONS = [
     tip: "Held, failed, or missing files. These jobs need intervention before they can continue." },
   { key: "paused", label: "Paused", collapsible: true,
     tip: "Manually paused jobs. Resume a job to return it to the download queue." },
+  { key: "post_queued", label: "Waiting to post-process",
+    tip: "Downloaded, waiting for a post-processing slot. Raise [post] strategy to run more at once." },
   { key: "waiting", label: "Waiting", ordered: true, collapsible: true,
     tip: "In the queue, in your order. These are the jobs move up / move down act on." },
 ];
@@ -5264,7 +5278,7 @@ document.addEventListener("click", (ev) => {
       key: pending.key(id, "delete"), kind: "delete", jobId: id,
       label: "Deleting torrent payload for “" + name + "”",
     }).then(r => {
-      if (r) toast({ text: "Deleted “" + name + "” and its validated torrent payload" });
+      if (r) toast({ text: "Removing “" + name + "” and the data it owns" });
     });
     return;
   }

@@ -216,7 +216,7 @@ async fn blocked_io_lane_preserves_actor_reads_and_noop_controls_without_faking_
 async fn engine_shutdown_drains_real_writer_acknowledgement_behind_full_result_channel() {
     let (tmp, mut owner, adapter, mut messages) = control_test_owner();
     let mut job = pending_job(1);
-    job.files[0].segments[0].size = 5;
+    job.files[0].segments.make_mut()[0].size = 5;
     recompute_job_totals(&mut job);
     let file = job.files[0].id;
     owner.state.jobs.push(job);
@@ -238,6 +238,7 @@ async fn engine_shutdown_drains_real_writer_acknowledgement_behind_full_result_c
         .engine_tx
         .try_send(EngineMsg::ConnectFailed {
             server: ServerId(99),
+            error: "test".into(),
         })
         .unwrap();
     assert_eq!(owner.engine_tx.capacity(), 0);
@@ -1108,7 +1109,7 @@ async fn failed_cleanup_scope_grants_only_exact_failure_metadata() {
         ("*PP:failure-at".into(), "123".into()),
         ("*PP:failure-disposition-attempts".into(), "1".into()),
     ]);
-    job.files[0].segments[0].state = SegmentState::Done {
+    job.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: 100,
         crc: 7,
@@ -1761,7 +1762,7 @@ async fn intact_publication_clears_previous_private_repair_marker() {
     let file = job.files[0].id;
     job.params
         .push((format!("*File:repair:{}", file.0), "5".into()));
-    job.files[0].segments[0].state = SegmentState::Done {
+    job.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: 5,
         crc: crc32fast::hash(b"hello"),
@@ -1917,6 +1918,7 @@ fn control_torrent_job() -> Job {
         removal_intent: None,
         removal_outcome: None,
         removal_confirmed_at_unix: None,
+        created_payload: None,
         stop_reason: None,
         files: Vec::new(),
         total_bytes: 1,
@@ -2173,6 +2175,286 @@ async fn torrent_storage_recovery_clears_the_stop_reason() {
     assert_eq!(torrent.phase, TorrentPhase::Queued);
     assert_eq!(torrent.stop_reason, None);
     assert_eq!(torrent.last_error, None);
+}
+
+/// Deliver one structural fact and let the owner fold it.
+async fn fold_fact(
+    owner: &mut Owner,
+    adapter: &crate::backend::BackendAdapterPort,
+    fact: BackendFact,
+) {
+    adapter.structural(fact).await.unwrap();
+    owner.fold_backend_structural();
+}
+
+fn stopped(reason: crate::backend::StopReason) -> BackendFact {
+    BackendFact::Stopped {
+        job: JobId(1),
+        reason,
+    }
+}
+
+/// A torrent the disk guard paused before it finished.
+fn storage_paused_torrent() -> Job {
+    let mut job = control_torrent_job();
+    job.status = JobStatus::Paused;
+    let torrent = job.torrent.as_mut().unwrap();
+    torrent.phase = TorrentPhase::PausedDownload;
+    torrent.last_error = Some("storage full".into());
+    torrent.stop_reason = Some(nzbd_types::TorrentStopReason::StorageFull);
+    job
+}
+
+/// The engine reports a full disk, and takes a start before the owner reads
+/// that report. The torrent runs, so it must not stay shown as paused.
+#[tokio::test]
+async fn a_torrent_started_across_a_full_disk_report_is_shown_running() {
+    use crate::backend::StopReason;
+    for (ready, intent, status, phase) in [
+        (
+            true,
+            TorrentControlIntent::Running,
+            JobStatus::Downloading,
+            TorrentPhase::Seeding,
+        ),
+        (
+            false,
+            TorrentControlIntent::Running,
+            JobStatus::Downloading,
+            TorrentPhase::Downloading,
+        ),
+        (
+            true,
+            TorrentControlIntent::Paused,
+            JobStatus::Paused,
+            TorrentPhase::PausedSeed,
+        ),
+    ] {
+        let (_tmp, mut owner, adapter, mut messages) = control_test_owner();
+        pump(&mut owner, &mut messages).await;
+        let mut job = control_torrent_job();
+        job.status = JobStatus::Downloading;
+        let torrent = job.torrent.as_mut().unwrap();
+        torrent.phase = phase;
+        torrent.ready_at_unix = ready.then_some(1);
+        torrent.control_intent = intent;
+        owner.state.jobs.push(job);
+
+        fold_fact(&mut owner, &adapter, stopped(StopReason::StorageFull)).await;
+        assert_eq!(owner.state.jobs[0].status, JobStatus::Paused);
+        fold_fact(&mut owner, &adapter, BackendFact::Resumed { job: JobId(1) }).await;
+        let job = &owner.state.jobs[0];
+        assert_eq!(job.status, status);
+        assert_eq!(job.torrent.as_ref().unwrap().phase, phase);
+        assert_eq!(
+            job.torrent.as_ref().unwrap().stop_reason.is_none(),
+            intent == TorrentControlIntent::Running
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_full_disk_is_recorded_against_the_folder_the_torrent_writes_to() {
+    use crate::{backend::StopReason, space_probe::SpaceOp};
+    let (tmp, mut owner, adapter, mut messages) = control_test_owner();
+    pump(&mut owner, &mut messages).await;
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let [default, films, elsewhere] = ["default", "films", "elsewhere"].map(|n| base.join(n));
+    for root in [&default, &films, &elsewhere] {
+        std::fs::create_dir_all(root).unwrap();
+    }
+    owner.torrent_payload_roots = vec![default.clone(), films.clone()];
+    for (payload_root, expected) in [
+        (PathBuf::new(), &default),
+        (films.clone(), &films),
+        // A seed kept for a media manager has a private folder in the root.
+        (films.join(".runner-seed-1"), &films),
+        (elsewhere.clone(), &elsewhere),
+    ] {
+        let mut job = control_torrent_job();
+        job.torrent.as_mut().unwrap().payload_root = payload_root;
+        owner.state.jobs = vec![job];
+        owner.enospc_failures.clear();
+        fold_fact(&mut owner, &adapter, stopped(StopReason::StorageFull)).await;
+        assert_eq!(
+            owner.enospc_failures.keys().collect::<Vec<_>>(),
+            [&SpaceOp::Directory(expected.clone())]
+        );
+        assert!(owner
+            .enospc_where
+            .as_ref()
+            .unwrap()
+            .contains(&*expected.to_string_lossy()));
+    }
+}
+
+#[tokio::test]
+async fn clearing_the_out_of_space_latch_releases_the_torrents_it_paused() {
+    let (_tmp, mut owner, _adapter, mut messages) = control_test_owner();
+    pump(&mut owner, &mut messages).await;
+    owner.observe_out_of_space_in("a write", None);
+    owner.state.jobs.push(storage_paused_torrent());
+    owner.update_disk_guard();
+    assert_eq!(owner.state.jobs[0].status, JobStatus::Paused);
+
+    owner.clear_enospc_latch();
+    assert!(!owner.disk_low);
+    let torrent = owner.state.jobs[0].torrent.as_ref().unwrap();
+    assert_eq!(owner.state.jobs[0].status, JobStatus::Queued);
+    assert_eq!(torrent.phase, TorrentPhase::Queued);
+    assert_eq!(torrent.stop_reason, None);
+}
+
+/// The guard pauses torrents on every volume. Taking the confirmation for a
+/// failed write would latch it, and blame volumes that have room.
+#[tokio::test]
+async fn the_disk_guards_own_pause_is_not_a_failed_write() {
+    use crate::backend::StopReason;
+    let (_tmp, mut owner, adapter, mut messages) = control_test_owner();
+    pump(&mut owner, &mut messages).await;
+    let mut job = control_torrent_job();
+    job.status = JobStatus::Downloading;
+    job.torrent.as_mut().unwrap().phase = TorrentPhase::Downloading;
+    owner.state.jobs.push(job);
+
+    // Confirmed after the guard opened again.
+    fold_fact(&mut owner, &adapter, stopped(StopReason::StorageHold)).await;
+    assert_eq!(owner.enospc_observed, 0);
+    assert!(!owner.enospc_latched && !owner.disk_low);
+    let job = &owner.state.jobs[0];
+    assert_eq!(job.status, JobStatus::Paused);
+    assert_eq!(
+        job.torrent.as_ref().unwrap().last_error.as_deref(),
+        Some("storage full")
+    );
+
+    owner.update_disk_guard();
+    assert_eq!(owner.state.jobs[0].status, JobStatus::Queued);
+}
+
+/// The torrent finishes just as the guard pauses it, so either fact can come
+/// first. It must seed once there is room, like any other finished torrent.
+#[tokio::test]
+async fn storage_recovery_releases_a_torrent_that_finished_as_it_was_paused() {
+    use crate::backend::StopReason;
+    for ready_first in [true, false] {
+        let (tmp, mut owner, adapter, mut messages) = control_test_owner();
+        pump(&mut owner, &mut messages).await;
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let content_path = root.join("payload.bin");
+        std::fs::write(&content_path, b"x").unwrap();
+        owner.torrent_payload_roots = vec![root];
+        let mut job = control_torrent_job();
+        job.status = JobStatus::Downloading;
+        job.torrent.as_mut().unwrap().phase = TorrentPhase::Downloading;
+        owner.state.jobs.push(job);
+        owner.torrent_progress.insert(
+            JobId(1),
+            crate::backend::TransferProgress {
+                verified_bytes: 1,
+                ..Default::default()
+            },
+        );
+        let ready = BackendFact::Ready {
+            job: JobId(1),
+            content_path,
+        };
+        let mut facts = [ready, stopped(StopReason::StorageHold)];
+        if !ready_first {
+            facts.reverse();
+        }
+        for fact in facts {
+            fold_fact(&mut owner, &adapter, fact).await;
+        }
+        let job = &owner.state.jobs[0];
+        assert_eq!(job.status, JobStatus::Paused);
+        assert!(job.torrent.as_ref().unwrap().ready_at_unix.is_some());
+
+        owner.update_disk_guard();
+        let job = &owner.state.jobs[0];
+        assert_eq!(job.status, JobStatus::Queued, "ready first: {ready_first}");
+        assert_eq!(
+            job.torrent.as_ref().unwrap().phase,
+            TorrentPhase::PausedSeed
+        );
+        assert_eq!(job.torrent.as_ref().unwrap().stop_reason, None);
+    }
+}
+
+/// Payload folders are recorded resolved, but configured as the user wrote
+/// them. The guard knows the volume only under the configured name.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_full_disk_is_recorded_under_the_configured_name_of_a_linked_folder() {
+    use crate::{backend::StopReason, space_probe::SpaceOp};
+    let (tmp, mut owner, adapter, mut messages) = control_test_owner();
+    pump(&mut owner, &mut messages).await;
+    let base = std::fs::canonicalize(tmp.path()).unwrap();
+    let (default, volume, link) = (base.join("default"), base.join("volume"), base.join("link"));
+    std::fs::create_dir_all(&default).unwrap();
+    std::fs::create_dir_all(&volume).unwrap();
+    std::os::unix::fs::symlink(&volume, &link).unwrap();
+    // A longer name for the folder above must not win over the closer match.
+    let above = default.join("deeper/link");
+    std::fs::create_dir_all(default.join("deeper")).unwrap();
+    std::os::unix::fs::symlink(&base, &above).unwrap();
+    owner.torrent_payload_roots = vec![default, link.clone(), above];
+    let mut job = control_torrent_job();
+    job.torrent.as_mut().unwrap().payload_root = volume;
+    owner.state.jobs.push(job);
+    fold_fact(&mut owner, &adapter, stopped(StopReason::StorageFull)).await;
+    assert_eq!(
+        owner.enospc_failures.keys().collect::<Vec<_>>(),
+        [&SpaceOp::Directory(link)]
+    );
+}
+
+/// Two requests can both reach the backend. The second finds nothing left.
+#[tokio::test]
+async fn a_repeated_removal_does_not_undo_a_recorded_deletion() {
+    use RemovalOutcome::{DataDeleted, DataKept};
+    for outcomes in [[DataDeleted, DataKept], [DataKept, DataDeleted]] {
+        let (_tmp, mut owner, adapter, mut messages) = control_test_owner();
+        pump(&mut owner, &mut messages).await;
+        owner.state.jobs.push(control_torrent_job());
+        for outcome in outcomes {
+            let job = JobId(1);
+            let fact = BackendFact::Removed { job, outcome };
+            adapter.structural(fact).await.unwrap();
+            owner.fold_backend_structural();
+        }
+        let torrent = owner.state.jobs[0].torrent.as_ref().unwrap();
+        assert_eq!(
+            torrent.removal_outcome,
+            Some(TorrentPayloadDisposition::Deleted)
+        );
+        assert!(torrent.removal_confirmed_at_unix.is_some());
+    }
+}
+
+#[tokio::test]
+async fn storage_recovery_keeps_the_error_of_a_torrent_being_removed() {
+    let (_tmp, mut owner, _adapter, mut messages) = control_test_owner();
+    pump(&mut owner, &mut messages).await;
+    let mut job = storage_paused_torrent();
+    let torrent = job.torrent.as_mut().unwrap();
+    torrent.removal_intent = Some(TorrentRemovalIntent { delete_data: true });
+    torrent.last_error = Some("some torrent files could not be deleted".into());
+    owner.state.jobs.push(job.clone());
+    owner.update_disk_guard();
+    assert_eq!(owner.state.jobs[0].status, JobStatus::Paused);
+    assert_eq!(owner.state.jobs[0].torrent, job.torrent);
+}
+
+#[tokio::test]
+async fn storage_recovery_leaves_a_held_torrent_held() {
+    let (_tmp, mut owner, _adapter, mut messages) = control_test_owner();
+    pump(&mut owner, &mut messages).await;
+    let mut job = storage_paused_torrent();
+    job.status = JobStatus::Held;
+    owner.state.jobs.push(job);
+    owner.update_disk_guard();
+    assert_eq!(owner.state.jobs[0].status, JobStatus::Held);
 }
 
 #[tokio::test]
@@ -2526,7 +2808,8 @@ fn pending_job(id: u32) -> Job {
             number: 1,
             size: 100,
             state: SegmentState::Pending,
-        }],
+        }]
+        .into(),
         crc32: None,
         finalized: false,
     }];
@@ -2587,7 +2870,7 @@ async fn pending_payload_allocation_does_not_starve_an_allocated_job() {
     assert!(matches!(
         &owner
             .state
-            .segment_mut(SegRef {
+            .segment(SegRef {
                 job: JobId(1),
                 file: FileId(10),
                 seg_number: 1,
@@ -3953,7 +4236,7 @@ fn restarted_recovery_job(id: u32, state: SegmentState) -> Job {
     });
     job.files[0].filename = "release.vol00+01.par2".into();
     job.files[0].is_par2 = true;
-    job.files[0].segments[0].state = state;
+    job.files[0].segments.make_mut()[0].state = state;
     job.files[0].finalized = matches!(state, SegmentState::Done { .. });
     recompute_job_totals(&mut job);
     job
@@ -4303,7 +4586,7 @@ async fn delayed_par_download_keeps_the_open_post_span() {
 
     let job = owner.state.job_mut(JobId(402)).unwrap();
     job.files[1].paused = true;
-    job.files[0].segments[0].state = SegmentState::Done {
+    job.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: 100,
         crc: 0,
@@ -4330,6 +4613,53 @@ async fn delayed_par_download_keeps_the_open_post_span() {
         no_completion_event(&mut events),
         "a delayed PAR fetch must not announce a second download completion"
     );
+}
+
+/// Live failure: with one download slot, a long priority-100 download kept a
+/// finished job's recovery volume waiting until repair gave up and the job's
+/// source was deleted.
+#[tokio::test]
+async fn delayed_par_fetch_is_leased_while_a_higher_priority_job_downloads() {
+    let (_tmp, mut owner, _adapter, mut messages) = control_test_owner();
+    pump(&mut owner, &mut messages).await;
+    install_control_test_server(&mut owner);
+    owner.state.max_active_downloads = 1;
+
+    let mut repairing = restarted_recovery_job(1, SegmentState::Pending);
+    repairing.status = JobStatus::Post {
+        stage: PostStage::ParVerify,
+    };
+    repairing.files[0].paused = true;
+    let volume = repairing.files[0].id;
+    let mut long = pending_job(2);
+    long.priority = 100;
+    long.status = JobStatus::Downloading;
+    let mut segments = Vec::new();
+    for number in 1..=50 {
+        let mut segment = long.files[0].segments[0].clone();
+        segment.number = number;
+        segments.push(segment);
+    }
+    long.files[0].segments = segments.into();
+    recompute_job_totals(&mut long);
+    owner.state.jobs = vec![repairing, long];
+    for id in [JobId(1), JobId(2)] {
+        allocate_for_test(&mut owner, &mut messages, id, false).await;
+    }
+    owner.writer_for(JobId(1), volume);
+    owner.writer_for(JobId(2), FileId(20));
+    pump(&mut owner, &mut messages).await;
+
+    let before = owner.grant_work(ServerId(1), 1);
+    assert_eq!(before[0].r.job, JobId(2));
+    assert_eq!(owner.unpause_par_blocks(JobId(1), 1, None), 1);
+
+    let leased: Vec<_> = owner
+        .grant_work(ServerId(1), 2)
+        .iter()
+        .map(|lease| lease.r.file)
+        .collect();
+    assert_eq!(leased, vec![volume, FileId(20)]);
 }
 
 #[tokio::test]
@@ -4428,7 +4758,7 @@ async fn failed_recovery_articles_return_to_verification_instead_of_disposition(
     failed_payload.id = FileId(4041);
     failed_payload.filename = "release.part001.rar".into();
     failed_payload.is_par2 = false;
-    failed_payload.segments[0].state = SegmentState::Failed;
+    failed_payload.segments.make_mut()[0].state = SegmentState::Failed;
     job.files.push(failed_payload);
     recompute_job_totals(&mut job);
     assert_eq!(final_status(&job).0, JobStatus::Failed);
@@ -5762,7 +6092,7 @@ async fn public_delete_cancels_pending_verification_and_retains_payload() {
         .unwrap();
     owner.allocation_cache.insert(JobId(41), allocation);
     owner.allocated_jobs.insert(JobId(41));
-    row.files[0].segments[0].state = SegmentState::Done {
+    row.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: 17,
         crc: crc32fast::hash(b"retained download"),
@@ -7557,7 +7887,7 @@ fn capacity_forecast_selects_finalized_and_repair_staging_paths() {
     let file = row.files[0].id;
     row.params
         .push((format!("*File:size:{}", file.0), (128 * 1024).to_string()));
-    row.files[0].segments[0].state = SegmentState::Done {
+    row.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: 65536,
         crc: crc32fast::hash(&[3; 65536]),
@@ -7584,7 +7914,7 @@ fn capacity_forecast_selects_finalized_and_repair_staging_paths() {
         legacy_remaining
     );
     row.files[0].finalized = true;
-    row.files[0].segments[0].state = SegmentState::Done {
+    row.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: 128 * 1024,
         crc: crc32fast::hash(&vec![3; 128 * 1024]),
@@ -7619,8 +7949,7 @@ async fn partial_download_capacity_and_restarted_writer_reserve_only_unwritten_b
     next.size = 65536;
     let mut last = next.clone();
     last.number = 3;
-    row.files[0].segments.push(next);
-    row.files[0].segments.push(last);
+    row.files[0].segments = vec![row.files[0].segments[0].clone(), next, last].into();
     owner.state.jobs.push(row);
     allocate_for_test(&mut owner, &mut messages, JobId(78), true).await;
     let source = owner.artifacts.for_job(78).unwrap().unwrap();
@@ -8170,7 +8499,7 @@ async fn naming_expectations_require_current_writer_and_durable_finalization() {
         record
             .params
             .push(("*File:generation:10".into(), "99".into()));
-        record.files[0].segments[0].state = SegmentState::Done {
+        record.files[0].segments.make_mut()[0].state = SegmentState::Done {
             offset: 0,
             len: bytes.len() as u32,
             crc: crc32fast::hash(bytes),
@@ -8256,7 +8585,7 @@ async fn write_failure_is_io_not_health() {
     pump(&mut owner, &mut messages).await;
     let mut job = pending_job(7);
     job.params.push(("monarr-transfer".into(), "t-7".into()));
-    job.files[0].segments[0].state = SegmentState::Done {
+    job.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: 100,
         crc: 1,
@@ -8294,7 +8623,7 @@ async fn failed_finalize_is_durable_and_never_marks_the_file_finalized() {
     let (_tmp, mut owner, _adapter, mut messages) = control_test_owner();
     pump(&mut owner, &mut messages).await;
     let mut job = pending_job(17);
-    job.files[0].segments[0].state = SegmentState::Done {
+    job.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: 100,
         crc: 1,
@@ -8329,7 +8658,7 @@ async fn zero_article_health_failure_skips_pp_admission() {
     let mut job = pending_job(8);
     job.params
         .push(("*Runner:LifecycleEligible".into(), "1".into()));
-    job.files[0].segments[0].state = SegmentState::Failed;
+    job.files[0].segments.make_mut()[0].state = SegmentState::Failed;
     recompute_job_totals(&mut job);
     owner.state.jobs.push(job);
     owner.check_job_complete(JobId(8));
@@ -8595,6 +8924,7 @@ async fn url_dispatch_complete_enqueue_timeout_reuses_cached_source() {
                 .engine_tx
                 .try_send(EngineMsg::ConnectFailed {
                     server: ServerId(99),
+                    error: "test".into(),
                 })
                 .unwrap();
             break;
@@ -9015,16 +9345,24 @@ async fn check_pending_writer_yields_owner_without_rescanning(post_fetch: bool) 
     release.send(()).unwrap();
     pump(&mut owner, &mut messages).await;
 
-    assert!(leases.is_empty());
-    assert_eq!(
-        attempts, 1,
-        "unready writer must yield the owner, not rescan once per queued job"
-    );
     assert!(matches!(blocked_segment, SegmentState::Pending));
-    assert!(
-        matches!(second_segment, SegmentState::Pending),
-        "active-download cap must remain in force"
-    );
+    if post_fetch {
+        // A repair fetch is outside the one slot, so the regular job in that
+        // slot keeps downloading while the recovery file's writer is born.
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].r.job, JobId(2));
+        assert_eq!(attempts, 2, "one rescan for the one waiting repair");
+    } else {
+        assert!(leases.is_empty());
+        assert_eq!(
+            attempts, 1,
+            "unready writer must yield the owner, not rescan once per queued job"
+        );
+        assert!(
+            matches!(second_segment, SegmentState::Pending),
+            "active-download cap must remain in force"
+        );
+    }
     assert!(birth_still_pending);
     assert!(
         !extra_births,
@@ -9046,7 +9384,7 @@ async fn pending_writer_birth_yields_owner_without_rescanning_queue() {
 }
 
 #[tokio::test]
-async fn pending_post_fetch_writer_yields_owner_without_rescanning_queue() {
+async fn pending_post_fetch_writer_does_not_stall_the_regular_slot() {
     check_pending_writer_yields_owner_without_rescanning(true).await;
 }
 
@@ -9432,7 +9770,10 @@ async fn recurring_identity_mismatch_fails_the_job_io_after_the_limit() {
     owner.state.jobs.push(pending_job(1));
     owner.state.jobs.push(pending_job(2));
     let file = owner.state.job(JobId(1)).unwrap().files[0].id;
-    owner.state.job_mut(JobId(1)).unwrap().files[0].segments[0].state = SegmentState::Done {
+    owner.state.job_mut(JobId(1)).unwrap().files[0]
+        .segments
+        .make_mut()[0]
+        .state = SegmentState::Done {
         offset: 0,
         len: 1,
         crc: 0,
@@ -9995,20 +10336,22 @@ async fn unhealthy_restored_job_ends_with_leased_articles_and_paused_pars() {
     pump(&mut owner, &mut messages).await;
     let mut job = pending_job(81);
     job.status = JobStatus::Downloading;
-    job.files[0].segments[0].state = SegmentState::Failed;
+    job.files[0].segments.make_mut()[0].state = SegmentState::Failed;
     let mut leased = job.files[0].segments[0].clone();
     leased.number = 2;
     leased.state = SegmentState::Leased {
         server: ServerId(1),
     };
-    job.files[0].segments.push(leased);
+    job.files[0].segments = [job.files[0].segments.to_vec(), vec![leased]]
+        .concat()
+        .into();
     let mut par = job.files[0].clone();
     par.id = FileId(811);
     par.is_par2 = true;
     par.paused = true;
-    par.segments.truncate(1);
-    par.segments[0].size = 1;
-    par.segments[0].state = SegmentState::Pending;
+    par.segments = par.segments[..1].to_vec().into();
+    par.segments.make_mut()[0].size = 1;
+    par.segments.make_mut()[0].state = SegmentState::Pending;
     job.files.push(par);
     recompute_job_totals(&mut job);
     owner.state.jobs.push(job);
@@ -10110,7 +10453,7 @@ async fn download_only_worker_reports_failure_without_local_terminal_history() {
         owner.worker_mode = true;
         let mut job = pending_job(82);
         job.status = JobStatus::Downloading;
-        job.files[0].segments[0].state = SegmentState::Failed;
+        job.files[0].segments.make_mut()[0].state = SegmentState::Failed;
         recompute_job_totals(&mut job);
         job.params.push((
             nzbd_state::artifacts::WORKER_CONTROL_CONTEXT_PARAM.into(),
@@ -10156,4 +10499,58 @@ async fn download_only_worker_reports_failure_without_local_terminal_history() {
             .any(|(key, _)| key == crate::terminal::DOWNLOAD_FAILURE_PARAM));
         assert!(owner.artifacts.terminal(82).unwrap().is_none());
     }
+}
+
+/// Finalizing runs on the owner loop and is retried until the writer is
+/// ready, so merging a very large file's article CRCs must be cheap. On nuc4
+/// an 83 GB file took 4.5 seconds per attempt and starved every other job.
+#[test]
+fn combining_a_very_large_files_crcs_does_not_stall_the_owner() {
+    const PIECE: u32 = 716_800;
+    let segments = (0..115_000u64)
+        .map(|n| (n * u64::from(PIECE), PIECE, n as u32))
+        .collect::<Vec<_>>();
+    let started = std::time::Instant::now();
+    let combined = combine_crcs(&segments);
+    let elapsed = started.elapsed();
+    assert!(combined.is_some());
+    // Unoptimized and on a loaded machine this stays far below the bound;
+    // building the operator per article does not.
+    assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+
+    let data = (0..=255u8).cycle().take(1_000).collect::<Vec<_>>();
+    let piece = |from: usize, to: usize| {
+        (
+            from as u64,
+            (to - from) as u32,
+            crc32fast::hash(&data[from..to]),
+        )
+    };
+    let uneven = [piece(0, 400), piece(400, 800), piece(800, 1_000)];
+    assert_eq!(combine_crcs(&uneven), Some(crc32fast::hash(&data)));
+    assert_eq!(combine_crcs(&[uneven[0], uneven[2]]), None, "a gap");
+}
+
+#[tokio::test]
+async fn only_a_real_connection_failure_blocks_the_server() {
+    let (_tmp, mut owner, _adapter, mut messages) = control_test_owner();
+    let job = pending_job(1);
+    let file = job.files[0].id;
+    let seg_number = job.files[0].segments[0].number;
+    owner.state.jobs.push(job);
+    let failed = |outcome| EngineMsg::SegmentFailed {
+        job: JobId(1),
+        file,
+        seg_number,
+        server: ServerId(1),
+        outcome,
+    };
+    owner.on_msg(failed(AttemptOutcome::Interrupted));
+    assert!(
+        !owner.is_blocked(ServerId(1)),
+        "Runner cut this connection itself"
+    );
+    owner.on_msg(failed(AttemptOutcome::ConnectionFailed));
+    assert!(owner.is_blocked(ServerId(1)));
+    pump(&mut owner, &mut messages).await;
 }

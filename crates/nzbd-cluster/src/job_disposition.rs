@@ -826,12 +826,12 @@ async fn inspect_owner(
     // queue actor joins payload writers and PP admissions before this returns.
     // A grant with a worker context has already been joined and independently
     // fenced. It can still occupy the projection while its outbox is replayed.
-    let recovery = shared
+    let local = shared
         .engine
-        .recovery_document()
+        .queue_job_metadata(job)
         .await
         .map_err(|error| error.to_string())?;
-    if let Some(local) = recovery.jobs.iter().find(|local| local.id == job) {
+    if let Some(local) = &local {
         if !local
             .params
             .iter()
@@ -856,12 +856,12 @@ async fn inspect_owner(
                 .remove_job_silent(job)
                 .await
                 .map_err(|error| error.to_string())?;
-            let recovery = shared
+            let remaining = shared
                 .engine
-                .recovery_document()
+                .queue_job_metadata(job)
                 .await
                 .map_err(|error| error.to_string())?;
-            if recovery.jobs.iter().any(|local| local.id == job) {
+            if remaining.is_some() {
                 return Err("local authority projection is still retiring".into());
             }
         } else {
