@@ -780,6 +780,7 @@ impl Engine {
             if !server.active {
                 continue;
             }
+            let own_cuts = Arc::<pool::OwnCuts>::default();
             for conn_index in 0..server.max_connections.max(1) {
                 tracker.spawn(pool::connection_task(pool::ConnCtx {
                     server: server.clone(),
@@ -790,6 +791,7 @@ impl Engine {
                     budgets: budget_rx.clone(),
                     budget_tracker: budget_tracker.clone(),
                     peeks: peeks.queue(server.id),
+                    own_cuts: own_cuts.clone(),
                     limiter: limiter.clone(),
                     meter: meter.clone(),
                     cancel: cancel.clone(),

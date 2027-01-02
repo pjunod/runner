@@ -238,6 +238,7 @@ async fn engine_shutdown_drains_real_writer_acknowledgement_behind_full_result_c
         .engine_tx
         .try_send(EngineMsg::ConnectFailed {
             server: ServerId(99),
+            error: "test".into(),
         })
         .unwrap();
     assert_eq!(owner.engine_tx.capacity(), 0);
@@ -8923,6 +8924,7 @@ async fn url_dispatch_complete_enqueue_timeout_reuses_cached_source() {
                 .engine_tx
                 .try_send(EngineMsg::ConnectFailed {
                     server: ServerId(99),
+                    error: "test".into(),
                 })
                 .unwrap();
             break;
@@ -10527,4 +10529,28 @@ fn combining_a_very_large_files_crcs_does_not_stall_the_owner() {
     let uneven = [piece(0, 400), piece(400, 800), piece(800, 1_000)];
     assert_eq!(combine_crcs(&uneven), Some(crc32fast::hash(&data)));
     assert_eq!(combine_crcs(&[uneven[0], uneven[2]]), None, "a gap");
+}
+
+#[tokio::test]
+async fn only_a_real_connection_failure_blocks_the_server() {
+    let (_tmp, mut owner, _adapter, mut messages) = control_test_owner();
+    let job = pending_job(1);
+    let file = job.files[0].id;
+    let seg_number = job.files[0].segments[0].number;
+    owner.state.jobs.push(job);
+    let failed = |outcome| EngineMsg::SegmentFailed {
+        job: JobId(1),
+        file,
+        seg_number,
+        server: ServerId(1),
+        outcome,
+    };
+    owner.on_msg(failed(AttemptOutcome::Interrupted));
+    assert!(
+        !owner.is_blocked(ServerId(1)),
+        "Runner cut this connection itself"
+    );
+    owner.on_msg(failed(AttemptOutcome::ConnectionFailed));
+    assert!(owner.is_blocked(ServerId(1)));
+    pump(&mut owner, &mut messages).await;
 }
