@@ -113,7 +113,7 @@ destination this table omits, it keeps it in its current position.
 | Web < 840 px | Bottom bar |
 | iPhone, Android phone | Bottom tab bar as a floating pill; the selected tab uses `raised` and `accent-text` |
 | iPad | Top tab pill that converts to a sidebar (`.sidebarAdaptable`) |
-| Android tablet | Navigation rail |
+| Android tablet | Navigation rail; by the viewer's choice an auto-hide rail or a top bar (Settings → Appearance → Navigation) |
 | Apple TV, Android TV | Top tab pill, centred, inside the safe area; Settings as a separate control at the trailing edge |
 
 ## 5. Shared components
