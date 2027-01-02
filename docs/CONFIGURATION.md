@@ -281,6 +281,12 @@ takes every connection until it has no segments left to hand out. Raising
 it splits the connection pool evenly between that many jobs; priority
 still decides *which* jobs are in the set, this decides how many.
 
+A finished download whose repair needs more PAR2 files fetches them outside
+this limit and ahead of the regular jobs. It is part of post-processing and
+gives up after `par_fetch_timeout_secs`, so it does not wait behind a long
+download. Pausing and quotas stop these fetches like any other, but the
+timeout keeps running meanwhile.
+
 It does not make anything faster. The same connections move the same
 bytes either way; they simply arrive spread across several jobs instead
 of completing one at a time, so the first job finishes later and the last

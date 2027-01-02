@@ -25,8 +25,8 @@ use crate::backend::{BackendCommand, BackendFact, BackendOwnerPort, RemovalOutco
 use crate::events::Event;
 use crate::failover::{AttemptOutcome, Ladder, SegmentAttempt, Verdict};
 use crate::queue::{
-    active_set, final_status, job_dir_name, next_for_server, pick_par_files, recompute_job_totals,
-    QueueState, SegRef, SelectionCtx, CLIENT_PARAM,
+    active_set_with_recovery, final_status, job_dir_name, next_for_server, pick_par_files,
+    recompute_job_totals, QueueState, SegRef, SelectionCtx, CLIENT_PARAM,
 };
 use crate::rate::{RateLimiter, SpeedMeter};
 use crate::recovery::{DurableFileProof, ProvenRange, WRITER_PROTOCOL};
@@ -6734,7 +6734,7 @@ impl Owner {
         {
             excluded.insert(*job, "verification/replacement".into());
         }
-        let allowed_post = self
+        let mut allowed_post = self
             .post_fetch_files
             .iter()
             .filter(|(job, _)| {
@@ -6786,6 +6786,12 @@ impl Owner {
 
             if let Err(e) = self.ensure_allocation(r.job, false) {
                 if matches!(e, nzbd_state::artifacts::Error::Busy(_)) {
+                    if allowed_post.remove(&r.job).is_some() {
+                        // A repair fetch holds no download slot, so its wait
+                        // must not idle the jobs that do.
+                        excluded.insert(r.job, "repair allocation pending".into());
+                        continue;
+                    }
                     // No allocation was admitted and no callback owns this
                     // row. Retain it in the queue and yield this bounded batch
                     // until the payload-capacity wakeup; preserve prior leases.
@@ -6798,6 +6804,7 @@ impl Owner {
                     // Writer retirement owns its own completion/wake-up. It is
                     // transient, not an allocation needing operator review.
                     // Exclude just this job for the rest of this bounded pass.
+                    allowed_post.remove(&r.job);
                     excluded.insert(r.job, "allocation/retirement pending".into());
                     continue;
                 }
@@ -6807,6 +6814,12 @@ impl Owner {
             }
             let writer = self.writer_for(r.job, r.file);
             let Some(generation) = self.writers.get(&r.file).map(|writer| writer.generation) else {
+                if allowed_post.remove(&r.job).is_some() {
+                    // As above: every recovery file's first lease waits here
+                    // for its writer, outside the download slots.
+                    excluded.insert(r.job, "repair writer pending".into());
+                    continue;
+                }
                 // Only an owner-handled persistence completion can publish the
                 // writer. Yield this batch instead of re-selecting its unchanged
                 // Pending segment once per queued job. Keep any leases already
@@ -10433,9 +10446,11 @@ impl Owner {
         for job in self.pending_control_revisions.keys() {
             unavailable.insert(*job, "control persistence pending".into());
         }
-        let mut desired = active_set(
+        let mut desired = active_set_with_recovery(
             &self.state,
             &unavailable,
+            &self.post_fetch_files,
+            true,
             self.quota_reached || self.disk_low,
             unix_now(),
         )
@@ -10498,9 +10513,11 @@ impl Owner {
     }
 
     fn rebalance_download_budget(&mut self, usenet_rate_bps: u64) {
-        let active = active_set(
+        let active = active_set_with_recovery(
             &self.state,
             &self.delegated,
+            &self.post_fetch_files,
+            true,
             self.quota_reached || self.disk_low,
             unix_now(),
         );
