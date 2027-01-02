@@ -26,6 +26,9 @@ pub enum AttemptOutcome {
     Success,
     /// TCP connect / TLS handshake failure, or the connection died mid-read.
     ConnectionFailed,
+    /// Runner cut the connection itself, to drop an abandoned job's article.
+    /// That says nothing about the server.
+    Interrupted,
     /// NNTP 430/420/423-class: the server does not have the article.
     ArticleMissing,
     CrcError,
@@ -207,6 +210,9 @@ impl<'a> Ladder<'a> {
         match outcome {
             AttemptOutcome::Success => Verdict::Done,
             AttemptOutcome::ConnectionFailed => Verdict::RetrySame { block_server: true },
+            AttemptOutcome::Interrupted => Verdict::RetrySame {
+                block_server: false,
+            },
             AttemptOutcome::ArticleMissing
             | AttemptOutcome::CrcError
             | AttemptOutcome::RetentionExceeded => {
@@ -326,6 +332,23 @@ mod tests {
             assert_eq!(
                 ladder.on_outcome(&mut att, ServerId(1), AttemptOutcome::ConnectionFailed),
                 Verdict::RetrySame { block_server: true }
+            );
+        }
+        assert_eq!(att.retries_left, 3);
+        assert!(att.failed.is_empty());
+    }
+
+    #[test]
+    fn interrupted_attempts_neither_block_the_server_nor_use_up_retries() {
+        let servers = vec![server(1, 0, 0, false)];
+        let ladder = Ladder::new(&servers);
+        let mut att = SegmentAttempt::new(3);
+        for _ in 0..10 {
+            assert_eq!(
+                ladder.on_outcome(&mut att, ServerId(1), AttemptOutcome::Interrupted),
+                Verdict::RetrySame {
+                    block_server: false
+                }
             );
         }
         assert_eq!(att.retries_left, 3);

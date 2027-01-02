@@ -18,7 +18,7 @@ use nzbd_yenc::{Status, YencDecoder, YencError};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
-use tokio::time::Duration;
+use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug, Default)]
@@ -84,6 +84,8 @@ pub(crate) struct ConnCtx {
     pub budget_tracker: Arc<BudgetTracker>,
     /// Articles release probes want from this server, read between batches.
     pub peeks: Arc<PeekQueue>,
+    /// Shared by all of this server's connections.
+    pub own_cuts: Arc<OwnCuts>,
     pub limiter: Arc<RateLimiter>,
     pub meter: Arc<SpeedMeter>,
     pub cancel: CancellationToken,
@@ -137,8 +139,54 @@ impl AdaptiveDepth {
     }
 }
 
+/// When Runner last cut one of a server's connections itself. For a moment
+/// after that the provider may still count the old connection and refuse a
+/// login on any of them, which is no reason to block the server.
+pub(crate) struct OwnCuts {
+    last: Mutex<Option<Instant>>,
+    window: Duration,
+    first_wait: Duration,
+}
+
+impl Default for OwnCuts {
+    fn default() -> Self {
+        Self {
+            last: Mutex::default(),
+            window: Duration::from_secs(10),
+            first_wait: Duration::from_secs(1),
+        }
+    }
+}
+
+impl OwnCuts {
+    fn record(&self) {
+        *self.last.lock().unwrap() = Some(Instant::now());
+    }
+
+    /// How long to wait before quietly trying again after `refused` refusals
+    /// in a row, or `None` if this error must block the server.
+    fn quiet_wait(&self, error: &TransportError, refused: u32) -> Option<Duration> {
+        // A server that does not answer is down, whoever closed what.
+        if matches!(error, TransportError::Timeout(_) | TransportError::Tls(_)) {
+            return None;
+        }
+        let last = (*self.last.lock().unwrap())?;
+        (last.elapsed() < self.window).then(|| self.first_wait * (1 << refused.min(2)))
+    }
+}
+
+/// Why a batch ended with the connection unusable.
+#[derive(Debug, PartialEq, Eq)]
+enum Dropped {
+    /// Runner cut it, to drop an abandoned job's article.
+    Interrupted,
+    /// The server or the network failed.
+    Lost,
+}
+
 pub(crate) async fn connection_task(mut ctx: ConnCtx) {
     let mut conn: Option<NntpConnection> = None;
+    let mut refused = 0;
     let mut adaptive = AdaptiveDepth::new(ctx.server.pipeline_depth.max(1) as usize);
 
     loop {
@@ -232,11 +280,26 @@ pub(crate) async fn connection_task(mut ctx: ConnCtx) {
             match connect_and_auth(&ctx).await {
                 Ok(c) => conn = Some(c),
                 Err(e) => {
-                    tracing::debug!(server = %ctx.server.name, error = %e, "connect failed");
+                    if let Some(wait) = ctx.own_cuts.quiet_wait(&e, refused) {
+                        refused += 1;
+                        tracing::info!(
+                            server = %ctx.server.name,
+                            error = %describe(&ctx, &e),
+                            retry_ms = wait.as_millis() as u64,
+                            "login refused just after dropping an abandoned download — retrying"
+                        );
+                        fail_leases(&ctx, &leases, AttemptOutcome::Interrupted).await;
+                        tokio::select! {
+                            _ = ctx.cancel.cancelled() => break,
+                            _ = tokio::time::sleep(wait) => {}
+                        }
+                        continue;
+                    }
                     let _ = ctx
                         .engine_tx
                         .send(EngineMsg::ConnectFailed {
                             server: ctx.server.id,
+                            error: describe(&ctx, &e),
                         })
                         .await;
                     fail_leases(&ctx, &leases, AttemptOutcome::ConnectionFailed).await;
@@ -250,9 +313,13 @@ pub(crate) async fn connection_task(mut ctx: ConnCtx) {
             }
         }
 
+        refused = 0;
         let c = conn.as_mut().unwrap();
-        if run_leases(c, &leases, &ctx).await.is_err() {
+        if let Err(dropped) = run_leases(c, &leases, &ctx).await {
             conn = None; // connection is unusable; leases already reported
+            if dropped == Dropped::Interrupted {
+                continue; // not the provider's doing: keep the depth
+            }
             let before = adaptive.get();
             adaptive.on_error();
             if adaptive.get() != before {
@@ -295,6 +362,37 @@ pub(crate) async fn connect_and_auth(ctx: &ConnCtx) -> Result<NntpConnection, Tr
     Ok(conn)
 }
 
+/// The error for the log. A provider may repeat the login in its refusal.
+fn describe(ctx: &ConnCtx, error: &TransportError) -> String {
+    let text = error.to_string();
+    [&ctx.server.username, &ctx.server.password]
+        .into_iter()
+        .flatten()
+        .filter(|secret| !secret.is_empty())
+        .fold(text, |text, secret| text.replace(secret.as_str(), "***"))
+}
+
+/// The connection was lost in use: return every lease, each naming the error
+/// first. Scoped like the lease itself, so one whose job is gone says nothing.
+async fn report_lost(ctx: &ConnCtx, leases: &[Lease], error: &TransportError) {
+    let error = describe(ctx, error);
+    for lease in leases {
+        let _ = ctx
+            .engine_tx
+            .send(EngineMsg::ScopedOutcome {
+                job: lease.r.job,
+                file: lease.r.file,
+                generation: lease.generation,
+                message: Box::new(EngineMsg::ConnectFailed {
+                    server: ctx.server.id,
+                    error: error.clone(),
+                }),
+            })
+            .await;
+    }
+    fail_leases(ctx, leases, AttemptOutcome::ConnectionFailed).await;
+}
+
 async fn fail_leases(ctx: &ConnCtx, leases: &[Lease], outcome: AttemptOutcome) {
     for lease in leases {
         let _ = ctx
@@ -316,17 +414,21 @@ async fn fail_leases(ctx: &ConnCtx, leases: &[Lease], outcome: AttemptOutcome) {
 }
 
 /// Send BODY for every lease (one write), then read the responses in order.
-/// `Err(())` means the connection died — every unprocessed lease has been
-/// reported back as `ConnectionFailed`.
-async fn run_leases(conn: &mut NntpConnection, leases: &[Lease], ctx: &ConnCtx) -> Result<(), ()> {
+/// An error means the connection is unusable and every unprocessed lease has
+/// been reported back: as `ConnectionFailed` if it was lost, as `Interrupted`
+/// if Runner cut it.
+async fn run_leases(
+    conn: &mut NntpConnection,
+    leases: &[Lease],
+    ctx: &ConnCtx,
+) -> Result<(), Dropped> {
     let cmds: Vec<Command<'_>> = leases
         .iter()
         .map(|l| Command::Body(l.message_id.as_str()))
         .collect();
     if let Err(e) = conn.send_pipelined(&cmds).await {
-        tracing::debug!(server = %ctx.server.name, error = %e, "pipelined send failed");
-        fail_leases(ctx, leases, AttemptOutcome::ConnectionFailed).await;
-        return Err(());
+        report_lost(ctx, leases, &e).await;
+        return Err(Dropped::Lost);
     }
 
     for (i, lease) in leases.iter().enumerate() {
@@ -335,17 +437,17 @@ async fn run_leases(conn: &mut NntpConnection, leases: &[Lease], ctx: &ConnCtx) 
             _ = lease.cancel.cancelled() => {
                 // A pipelined response cannot be skipped: retire the connection,
                 // returning the other jobs' leases for a fresh connection.
-                fail_leases(ctx, &leases[i..], AttemptOutcome::ConnectionFailed).await;
-                return Err(());
+                ctx.own_cuts.record();
+                fail_leases(ctx, &leases[i..], AttemptOutcome::Interrupted).await;
+                return Err(Dropped::Interrupted);
             }
             result = handle_one(conn, lease, ctx) => result,
         };
         match result {
             Ok(()) => {}
             Err(e) => {
-                tracing::debug!(server = %ctx.server.name, error = %e, "connection lost mid-lease");
-                fail_leases(ctx, &leases[i..], AttemptOutcome::ConnectionFailed).await;
-                return Err(());
+                report_lost(ctx, &leases[i..], &e).await;
+                return Err(Dropped::Lost);
             }
         }
     }
@@ -552,6 +654,7 @@ mod adaptive_tests {
                 budgets,
                 budget_tracker: Arc::new(BudgetTracker::new(1)),
                 peeks: Arc::default(),
+                own_cuts: Arc::default(),
                 limiter: Arc::new(RateLimiter::new(None)),
                 meter: Arc::new(SpeedMeter::new()),
                 cancel,
@@ -601,17 +704,41 @@ mod adaptive_tests {
             request.await.unwrap();
             cancel.cancel();
         });
-        assert!(tokio::time::timeout(
+        // Another job's article shares the pipeline: it must go back to the
+        // queue without blaming the server.
+        let other = Lease {
+            r: SegRef {
+                job: JobId(8),
+                ..lease.r
+            },
+            message_id: "other@example".into(),
+            writer: lease.writer.clone(),
+            generation: 9,
+            cancel: CancellationToken::new(),
+        };
+        let result = tokio::time::timeout(
             Duration::from_secs(1),
-            run_leases(&mut conn, &[lease], &ctx)
+            run_leases(&mut conn, &[lease, other], &ctx),
         )
         .await
-        .unwrap()
-        .is_err());
-        assert!(matches!(
-            engine_rx.recv().await,
-            Some(EngineMsg::ScopedOutcome { .. })
-        ));
+        .unwrap();
+        assert_eq!(result, Err(Dropped::Interrupted));
+        for expected in [JobId(3), JobId(8)] {
+            match engine_rx.try_recv() {
+                Ok(EngineMsg::ScopedOutcome { job, message, .. }) => {
+                    assert_eq!(job, expected);
+                    assert!(matches!(
+                        *message,
+                        EngineMsg::SegmentFailed {
+                            outcome: AttemptOutcome::Interrupted,
+                            ..
+                        }
+                    ));
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(engine_rx.try_recv().is_err(), "no connection failure");
         canceler.await.unwrap();
         drop(conn);
         server.await.unwrap();
@@ -940,7 +1067,8 @@ mod adaptive_tests {
         assert!(matches!(
             engine_rx.recv().await,
             Some(EngineMsg::ConnectFailed {
-                server: ServerId(1)
+                server: ServerId(1),
+                ..
             })
         ));
         assert!(matches!(
@@ -951,5 +1079,132 @@ mod adaptive_tests {
         cancel.cancel();
         task.await.unwrap();
         server.join().unwrap();
+    }
+
+    /// A provider that accepts one login, then refuses `refusals` more.
+    /// Runs a connection task whose first article is abandoned mid-response,
+    /// and returns what it told the owner, up to `until`.
+    async fn after_an_abandoned_article(
+        refusals: usize,
+        window: Duration,
+        until: impl Fn(&[String]) -> bool,
+    ) -> Vec<String> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (requested, mut request) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            for login in 0.. {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                if (1..=refusals).contains(&login) {
+                    let refusal = b"502 too many connections for someone\r\n";
+                    socket.get_mut().write_all(refusal).await.unwrap();
+                    continue;
+                }
+                socket.get_mut().write_all(b"200 ready\r\n").await.unwrap();
+                let requested = requested.clone();
+                held.push(tokio::spawn(async move {
+                    let mut command = String::new();
+                    while socket.read_line(&mut command).await.is_ok_and(|n| n > 0) {
+                        let _ = requested.send(login); // and never answer
+                        command.clear();
+                    }
+                }));
+            }
+        });
+        let (engine_tx, mut engine_rx) = mpsc::channel(64);
+        let stop = CancellationToken::new();
+        let mut definition = test_server(port);
+        definition.username = Some("someone".into());
+        let (mut ctx, _epoch, _budget) = context(definition, engine_tx, stop.clone());
+        ctx.read_timeout = Duration::from_secs(30);
+        ctx.own_cuts = Arc::new(OwnCuts {
+            last: Mutex::default(),
+            window,
+            first_wait: Duration::from_millis(1),
+        });
+        let task = tokio::spawn(connection_task(ctx));
+        let (writer, _written) = mpsc::channel(1);
+        let abandoned = CancellationToken::new();
+        let mut log: Vec<String> = Vec::new();
+        let drive = async {
+            while !until(&log) {
+                tokio::select! {
+                    Some(login) = request.recv() => {
+                        log.push(format!("article requested on login {login}"));
+                        abandoned.cancel();
+                    }
+                    message = engine_rx.recv() => match message.unwrap() {
+                        EngineMsg::WorkRequest { reply, .. } => {
+                            let first = log.is_empty();
+                            let _ = reply.send(vec![Lease {
+                                r: SegRef { job: JobId(3), file: FileId(4), seg_number: 5 },
+                                message_id: "article@example".into(),
+                                writer: writer.clone(),
+                                generation: 7,
+                                cancel: if first { abandoned.clone() } else { CancellationToken::new() },
+                            }]);
+                        }
+                        EngineMsg::ConnectFailed { error, .. } => log.push(format!("blocked: {error}")),
+                        EngineMsg::ScopedOutcome { message, .. } => match *message {
+                            EngineMsg::SegmentFailed { outcome, .. } => log.push(format!("{outcome:?}")),
+                            other => panic!("unexpected {other:?}"),
+                        },
+                        other => panic!("unexpected {other:?}"),
+                    },
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), drive)
+            .await
+            .expect("the connection task made no progress");
+        stop.cancel();
+        task.abort();
+        server.abort();
+        log
+    }
+
+    #[tokio::test]
+    async fn refused_reconnects_after_our_own_cut_do_not_block_the_server() {
+        let window = Duration::from_secs(60);
+        let log = after_an_abandoned_article(4, window, |log| {
+            log.contains(&"article requested on login 5".into())
+        })
+        .await;
+        assert!(
+            !log.iter().any(|line| line.starts_with("blocked")),
+            "{log:?}"
+        );
+        let interrupted = log.iter().filter(|line| *line == "Interrupted").count();
+        assert_eq!(interrupted, 5, "the cut and four refusals: {log:?}");
+    }
+
+    #[tokio::test]
+    async fn a_lasting_refusal_is_reported_with_the_providers_own_words() {
+        let blocked = |log: &[String]| log.iter().any(|line| line.starts_with("blocked"));
+        let log = after_an_abandoned_article(usize::MAX, Duration::from_millis(50), blocked).await;
+        assert_eq!(
+            log.last().unwrap(),
+            "blocked: unexpected response: 502 too many connections for ***"
+        );
+    }
+
+    #[test]
+    fn only_a_prompt_refusal_soon_after_a_cut_is_quiet() {
+        let refusal = TransportError::AuthRejected(502, "too many connections".into());
+        let cuts = OwnCuts::default();
+        assert_eq!(cuts.quiet_wait(&refusal, 0), None, "no cut yet");
+        cuts.record();
+        let waits = [0, 1, 2, 3].map(|n| cuts.quiet_wait(&refusal, n).unwrap().as_secs());
+        assert_eq!(waits, [1, 2, 4, 4]);
+        assert_eq!(
+            cuts.quiet_wait(&TransportError::Timeout("connect"), 0),
+            None,
+            "a server that does not answer is down"
+        );
+        *cuts.last.lock().unwrap() = Instant::now().checked_sub(Duration::from_secs(11));
+        assert_eq!(cuts.quiet_wait(&refusal, 0), None, "long ago");
     }
 }

@@ -14,6 +14,25 @@ post-processing slot meanwhile, so other jobs can be processed. A cluster
 worker keeps the slot. Low disk space still spends the time: the waiting job
 can itself be what the out-of-space hold waits for.
 
+## Giving up on a download no longer counts as a server failure — 2027-01-01 (no version bump)
+
+When Runner gives up on a download it cuts the connections that are waiting for
+its articles, because a response already asked for cannot be skipped. It
+reported that as a connection failure. An article of another download waiting
+on the same connection was enough to block the whole server for 10 seconds, and
+so was a provider refusing the reconnect because it still counted the old
+connection. On nuc4 the only news server was blocked twice in a minute, each
+time two to three seconds after a download was given up. The log did not say
+which of the two it was.
+
+- A connection Runner cuts itself no longer blocks the server, and does not
+  lower the pipeline depth.
+- For 10 seconds after such a cut, a refused login on any of that server's
+  connections does not block it either. Only the refused connection waits, 1, 2
+  and then 4 seconds, while the others keep downloading. A server that does not
+  answer, or keeps refusing, is blocked as before.
+- The log line for a blocked server now names the error.
+
 ## Repair no longer waits behind a long download — 2027-01-02 (no version bump)
 
 A 5.3 GB release with one missing article out of 7,394 failed as beyond repair
