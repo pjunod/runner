@@ -1,6 +1,7 @@
 //! Bounded memoization of serialized jobs. Every result is a complete snapshot;
 //! neither decoding nor replay depends on this cache or on an earlier file.
 use crate::{snapshot_codec, Job, JobId, QueueSnapshotDoc, StateError, QUEUE_SCHEMA_VERSION};
+use nzbd_types::{FileEntry, SegmentListId};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
@@ -9,7 +10,10 @@ const MAX_JOBS: usize = 4096;
 const MAX_BUDGET: usize = 768 * 1024 * 1024;
 // Covers both hash tables, entry headers and capacity slack at MAX_JOBS.
 const MAP_RESERVE: usize = 16 * 1024 * 1024;
-const MAX_STAGED_FRAMES: usize = 256 * 1024 * 1024;
+// The incident queue of 2027-01-01 stored 518 MB of JSON as 153 MB. At that
+// ratio the 1 GiB document limit needs about 305 MiB, and giving up earlier
+// costs a whole plain-text copy on every save.
+const MAX_STAGED_FRAMES: usize = 384 * 1024 * 1024;
 const MAX_JOB_FRAGMENT: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -31,8 +35,11 @@ impl Frame {
     fn new(raw: &[u8], comma: bool) -> Result<Self, StateError> {
         let mut crc = crc32fast::Hasher::new();
         crc.update(raw);
+        let mut bytes = snapshot_codec::encode_frame(raw)?;
+        // Frames are the bulk of the cache; do not keep their growth slack.
+        bytes.shrink_to_fit();
         Ok(Self {
-            bytes: snapshot_codec::encode_frame(raw)?,
+            bytes,
             raw_len: raw.len() as u64,
             crc,
             comma,
@@ -40,13 +47,33 @@ impl Frame {
     }
 }
 struct Entry {
+    /// The encoded row without its article lists, which are nearly all of it.
     job: Job,
+    /// Which lists were encoded, one per file. Weak: recognizing an unchanged
+    /// job must not keep a second queue, or an outdated list, in memory.
+    segments: Vec<SegmentListId>,
     frame: Frame,
     estimate: usize,
 }
+impl Entry {
+    fn new(mut job: Job, frame: Frame, estimate: usize) -> Self {
+        let segments = job
+            .files
+            .iter_mut()
+            .map(|file| std::mem::take(&mut file.segments).id())
+            .collect();
+        Self {
+            job,
+            segments,
+            frame,
+            estimate,
+        }
+    }
+}
 
-/// Retains at most one current copy of each eligible job, with an explicit
-/// conservative allocated-capacity budget. It conveys no durability authority.
+/// Retains each eligible job's compressed form and the metadata to recognize
+/// it, with an explicit conservative allocated-capacity budget. Article
+/// records stay owned by the queue alone. It conveys no durability authority.
 pub struct SnapshotEncoder {
     entries: HashMap<JobId, Entry>,
     budget: usize,
@@ -69,7 +96,7 @@ impl SnapshotEncoder {
         self.stats
     }
 
-    /// Consume an already-owned document; cache retention does not clone jobs.
+    /// Consume a document. Its article lists are released on return.
     pub fn encode(&mut self, doc: QueueSnapshotDoc) -> Result<Vec<u8>, StateError> {
         let result = self.encode_inner(doc);
         if result.is_err() {
@@ -142,9 +169,7 @@ impl SnapshotEncoder {
             let eligible = job.torrent.is_none() && !duplicates.contains(&job.id);
             let frame = match prior {
                 Some(entry)
-                    if eligible
-                        && entry.frame.comma == (index != 0)
-                        && same_job(&entry.job, job) =>
+                    if eligible && entry.frame.comma == (index != 0) && same_job(&entry, job) =>
                 {
                     self.stats.reused_jobs += 1;
                     entry.frame
@@ -226,14 +251,8 @@ impl SnapshotEncoder {
         output.extend_from_slice(&last.bytes);
         for ((job, frame), estimate) in doc.jobs.into_iter().zip(frames).zip(retain) {
             if let Some(estimate) = estimate {
-                self.entries.insert(
-                    job.id,
-                    Entry {
-                        job,
-                        frame,
-                        estimate,
-                    },
-                );
+                self.entries
+                    .insert(job.id, Entry::new(job, frame, estimate));
             }
         }
         self.stats.cached_jobs = self.entries.len();
@@ -249,36 +268,90 @@ fn overflow() -> StateError {
     StateError::Corrupt("snapshot encoding length overflow".into())
 }
 
-fn same_job(left: &Job, right: &Job) -> bool {
-    // Exhaustive on purpose: additions to Job require a serialization-equivalence
-    // audit here. Torrent records contain floats (-0.0 == 0.0 is not byte-equal),
-    // so they are always freshly encoded. All remaining nested types derive Eq.
+/// Byte-equivalence of a job with an encoded one. Article lists compare by
+/// identity: an equal but rebuilt list only costs one more encoding.
+fn same_job(entry: &Entry, job: &Job) -> bool {
+    // Exhaustive on purpose: additions to Job or FileEntry require a
+    // serialization-equivalence audit here. Torrent records contain floats
+    // (-0.0 == 0.0 is not byte-equal), so they are always freshly encoded.
+    // All remaining nested types derive Eq.
     let Job {
-        id: _,
-        kind: _,
-        name: _,
-        dir_name: _,
-        name_provisional: _,
-        delivery_lifecycle: _,
-        queued_at_unix: _,
-        original_name: _,
-        category: _,
-        priority: _,
-        dupe: _,
-        params: _,
-        files: _,
-        totals: _,
-        status: _,
-        torrent: _,
-        stages: _,
-    } = left;
-    left.torrent.is_none() && right.torrent.is_none() && left == right
+        id,
+        kind,
+        name,
+        dir_name,
+        name_provisional,
+        delivery_lifecycle,
+        queued_at_unix,
+        original_name,
+        category,
+        priority,
+        dupe,
+        params,
+        files,
+        totals,
+        status,
+        torrent,
+        stages,
+    } = job;
+    let old = &entry.job;
+    torrent.is_none()
+        && old.torrent.is_none()
+        && *id == old.id
+        && *kind == old.kind
+        && *name == old.name
+        && *dir_name == old.dir_name
+        && *name_provisional == old.name_provisional
+        && *delivery_lifecycle == old.delivery_lifecycle
+        && *queued_at_unix == old.queued_at_unix
+        && *original_name == old.original_name
+        && *category == old.category
+        && *priority == old.priority
+        && *dupe == old.dupe
+        && *params == old.params
+        && *totals == old.totals
+        && *status == old.status
+        && *stages == old.stages
+        && files.len() == old.files.len()
+        && files
+            .iter()
+            .zip(&old.files)
+            .zip(&entry.segments)
+            .all(|((file, old), encoded)| same_file(old, encoded, file))
 }
 
-// Count capacities, not serialized lengths, including containers and every
-// owned string/Box allocation. Double requested capacity plus 64 bytes per
-// allocation supplies allocator/slack headroom; the real-process benchmark
-// reports RSS separately rather than claiming this estimate is an RSS limit.
+fn same_file(old: &FileEntry, encoded: &SegmentListId, file: &FileEntry) -> bool {
+    let FileEntry {
+        id,
+        subject,
+        filename,
+        filename_confirmed,
+        is_par2,
+        paused,
+        groups,
+        date,
+        segments,
+        crc32,
+        finalized,
+    } = file;
+    segments.is(encoded)
+        && *id == old.id
+        && *subject == old.subject
+        && *filename == old.filename
+        && *filename_confirmed == old.filename_confirmed
+        && *is_par2 == old.is_par2
+        && *paused == old.paused
+        && *groups == old.groups
+        && *date == old.date
+        && *crc32 == old.crc32
+        && *finalized == old.finalized
+}
+
+// Count what an entry keeps, in capacities rather than serialized lengths,
+// including containers and every owned string. Article records are not kept.
+// Double requested capacity plus 64 bytes per allocation supplies
+// allocator/slack headroom; the real-process benchmark reports RSS separately
+// rather than claiming this estimate is an RSS limit.
 fn allocation(capacity: usize) -> usize {
     if capacity == 0 {
         0
@@ -335,18 +408,9 @@ fn estimate_job(job: &Job) -> usize {
             .saturating_add(string_heap(&file.subject))
             .saturating_add(string_heap(&file.filename))
             .saturating_add(vec_heap(&file.groups))
-            .saturating_add(vec_heap(&file.segments));
+            .saturating_add(allocation(size_of::<SegmentListId>() * 4));
         for group in &file.groups {
             n = n.saturating_add(string_heap(group));
-        }
-        for segment in &file.segments {
-            let nzbd_types::Segment {
-                message_id: _,
-                number: _,
-                size: _,
-                state: _,
-            } = segment;
-            n = n.saturating_add(allocation(segment.message_id.len()));
         }
     }
     n
@@ -445,7 +509,8 @@ mod tests {
                         len: 5,
                         crc: 123,
                     },
-                }],
+                }]
+                .into(),
                 crc32: Some(123),
                 finalized: false,
             }],
@@ -536,6 +601,17 @@ mod tests {
         reordered.max_active_downloads = 1;
         exact(&mut encoder, reordered);
     }
+    /// Give `changed` the lists `base` has wherever they are equal, as a live
+    /// queue would, so that only the intended difference can cause encoding.
+    fn share_unchanged_lists(base: &QueueSnapshotDoc, changed: &mut QueueSnapshotDoc) {
+        for (base, changed) in base.jobs.iter().zip(&mut changed.jobs) {
+            for (base, changed) in base.files.iter().zip(&mut changed.files) {
+                if base.segments == changed.segments {
+                    changed.segments = base.segments.clone();
+                }
+            }
+        }
+    }
     fn scalar_paths(value: &serde_json::Value, path: String, output: &mut Vec<String>) {
         match value {
             serde_json::Value::Array(values) => {
@@ -613,14 +689,17 @@ mod tests {
             for replacement in candidates {
                 let mut changed = value.clone();
                 *changed.pointer_mut(&path).unwrap() = replacement;
-                let Ok(changed) = serde_json::from_value::<QueueSnapshotDoc>(changed) else {
+                let Ok(mut changed) = serde_json::from_value::<QueueSnapshotDoc>(changed) else {
                     continue;
                 };
+                share_unchanged_lists(&base, &mut changed);
                 if serde_json::to_vec(&changed).unwrap() == serde_json::to_vec(&base).unwrap() {
                     continue;
                 }
                 exact(&mut encoder, base.clone());
                 exact(&mut encoder, changed);
+                // A changed id may collide with another row's.
+                assert!(encoder.stats().reused_jobs >= 1, "{path} changed one row");
                 checked += 1;
                 break;
             }
@@ -659,6 +738,38 @@ mod tests {
         assert_eq!(encoder.stats().reused_jobs, 2);
         assert_eq!(encoder.stats().encoded_jobs, 1);
         assert!(!encoder.entries.contains_key(&JobId(3)));
+    }
+
+    #[test]
+    fn every_article_change_is_encoded_and_nothing_else_is() {
+        let mut encoder = SnapshotEncoder::default();
+        let mut live = doc();
+        exact(&mut encoder, live.clone());
+        for state in [
+            SegmentState::Leased {
+                server: ServerId(1),
+            },
+            SegmentState::Done {
+                offset: 0,
+                len: 9,
+                crc: 8,
+            },
+            SegmentState::Failed,
+            SegmentState::Pending,
+        ] {
+            // Once while a captured document still shares the list, and once
+            // when the encoder's own weak id is the only other reference.
+            let captured = live.clone();
+            live.jobs[1].files[0].segments.make_mut()[0].state = state;
+            exact(&mut encoder, live.clone());
+            assert_eq!(encoder.stats().encoded_jobs, 1);
+            exact(&mut encoder, captured);
+            live.jobs[2].files[0].segments.make_mut()[0].state = state;
+            exact(&mut encoder, live.clone());
+            assert_eq!(encoder.stats().encoded_jobs, 2);
+            exact(&mut encoder, live.clone());
+            assert_eq!(encoder.stats().reused_jobs, 3);
+        }
     }
 
     #[test]

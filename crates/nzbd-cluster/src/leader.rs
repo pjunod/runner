@@ -3995,7 +3995,8 @@ mod tests {
                     len: payload.len() as u32,
                     crc: crc32fast::hash(payload),
                 },
-            }],
+            }]
+            .into(),
         });
         let mut ready = test_job(2);
         ready.status = JobStatus::Queued;
@@ -4369,7 +4370,8 @@ mod tests {
                 number: 1,
                 size: 100,
                 state: nzbd_types::SegmentState::Pending,
-            }],
+            }]
+            .into(),
         });
         let mut local = durable.clone();
         local.params.push(("*File:size:77".into(), "100".into()));
@@ -4396,7 +4398,7 @@ mod tests {
             .push(("*File:size:77".into(), "101".into()));
         assert!(!crate::control_recovery::source_intent_matches(&duplicate, &durable).unwrap());
         let mut changed_source = local.clone();
-        changed_source.files[0].segments[0].message_id = "other@example".into();
+        changed_source.files[0].segments.make_mut()[0].message_id = "other@example".into();
         assert!(!crate::control_recovery::grant_intent_matches(&changed_source, &durable).unwrap());
         let mut changed_intent = local.clone();
         changed_intent.priority += 1;
@@ -4534,7 +4536,8 @@ mod tests {
                     len: 100,
                     crc: 1,
                 },
-            }],
+            }]
+            .into(),
             crc32: None,
             finalized: true,
         });

@@ -137,8 +137,8 @@ mod tests {
             (150, 150)
         );
         let mut record = file(&[(0, 100), (100, 100)]);
-        record.segments[0].state = SegmentState::Pending;
-        record.segments[1].state = SegmentState::Failed;
+        record.segments.make_mut()[0].state = SegmentState::Pending;
+        record.segments.make_mut()[1].state = SegmentState::Failed;
         assert_eq!(done_coverage(&record, 200), (0, 0));
     }
     #[test]

@@ -216,7 +216,7 @@ async fn blocked_io_lane_preserves_actor_reads_and_noop_controls_without_faking_
 async fn engine_shutdown_drains_real_writer_acknowledgement_behind_full_result_channel() {
     let (tmp, mut owner, adapter, mut messages) = control_test_owner();
     let mut job = pending_job(1);
-    job.files[0].segments[0].size = 5;
+    job.files[0].segments.make_mut()[0].size = 5;
     recompute_job_totals(&mut job);
     let file = job.files[0].id;
     owner.state.jobs.push(job);
@@ -1108,7 +1108,7 @@ async fn failed_cleanup_scope_grants_only_exact_failure_metadata() {
         ("*PP:failure-at".into(), "123".into()),
         ("*PP:failure-disposition-attempts".into(), "1".into()),
     ]);
-    job.files[0].segments[0].state = SegmentState::Done {
+    job.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: 100,
         crc: 7,
@@ -1761,7 +1761,7 @@ async fn intact_publication_clears_previous_private_repair_marker() {
     let file = job.files[0].id;
     job.params
         .push((format!("*File:repair:{}", file.0), "5".into()));
-    job.files[0].segments[0].state = SegmentState::Done {
+    job.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: 5,
         crc: crc32fast::hash(b"hello"),
@@ -2807,7 +2807,8 @@ fn pending_job(id: u32) -> Job {
             number: 1,
             size: 100,
             state: SegmentState::Pending,
-        }],
+        }]
+        .into(),
         crc32: None,
         finalized: false,
     }];
@@ -2868,7 +2869,7 @@ async fn pending_payload_allocation_does_not_starve_an_allocated_job() {
     assert!(matches!(
         &owner
             .state
-            .segment_mut(SegRef {
+            .segment(SegRef {
                 job: JobId(1),
                 file: FileId(10),
                 seg_number: 1,
@@ -4234,7 +4235,7 @@ fn restarted_recovery_job(id: u32, state: SegmentState) -> Job {
     });
     job.files[0].filename = "release.vol00+01.par2".into();
     job.files[0].is_par2 = true;
-    job.files[0].segments[0].state = state;
+    job.files[0].segments.make_mut()[0].state = state;
     job.files[0].finalized = matches!(state, SegmentState::Done { .. });
     recompute_job_totals(&mut job);
     job
@@ -4584,7 +4585,7 @@ async fn delayed_par_download_keeps_the_open_post_span() {
 
     let job = owner.state.job_mut(JobId(402)).unwrap();
     job.files[1].paused = true;
-    job.files[0].segments[0].state = SegmentState::Done {
+    job.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: 100,
         crc: 0,
@@ -4709,7 +4710,7 @@ async fn failed_recovery_articles_return_to_verification_instead_of_disposition(
     failed_payload.id = FileId(4041);
     failed_payload.filename = "release.part001.rar".into();
     failed_payload.is_par2 = false;
-    failed_payload.segments[0].state = SegmentState::Failed;
+    failed_payload.segments.make_mut()[0].state = SegmentState::Failed;
     job.files.push(failed_payload);
     recompute_job_totals(&mut job);
     assert_eq!(final_status(&job).0, JobStatus::Failed);
@@ -6043,7 +6044,7 @@ async fn public_delete_cancels_pending_verification_and_retains_payload() {
         .unwrap();
     owner.allocation_cache.insert(JobId(41), allocation);
     owner.allocated_jobs.insert(JobId(41));
-    row.files[0].segments[0].state = SegmentState::Done {
+    row.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: 17,
         crc: crc32fast::hash(b"retained download"),
@@ -7838,7 +7839,7 @@ fn capacity_forecast_selects_finalized_and_repair_staging_paths() {
     let file = row.files[0].id;
     row.params
         .push((format!("*File:size:{}", file.0), (128 * 1024).to_string()));
-    row.files[0].segments[0].state = SegmentState::Done {
+    row.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: 65536,
         crc: crc32fast::hash(&[3; 65536]),
@@ -7865,7 +7866,7 @@ fn capacity_forecast_selects_finalized_and_repair_staging_paths() {
         legacy_remaining
     );
     row.files[0].finalized = true;
-    row.files[0].segments[0].state = SegmentState::Done {
+    row.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: 128 * 1024,
         crc: crc32fast::hash(&vec![3; 128 * 1024]),
@@ -7900,8 +7901,7 @@ async fn partial_download_capacity_and_restarted_writer_reserve_only_unwritten_b
     next.size = 65536;
     let mut last = next.clone();
     last.number = 3;
-    row.files[0].segments.push(next);
-    row.files[0].segments.push(last);
+    row.files[0].segments = vec![row.files[0].segments[0].clone(), next, last].into();
     owner.state.jobs.push(row);
     allocate_for_test(&mut owner, &mut messages, JobId(78), true).await;
     let source = owner.artifacts.for_job(78).unwrap().unwrap();
@@ -8451,7 +8451,7 @@ async fn naming_expectations_require_current_writer_and_durable_finalization() {
         record
             .params
             .push(("*File:generation:10".into(), "99".into()));
-        record.files[0].segments[0].state = SegmentState::Done {
+        record.files[0].segments.make_mut()[0].state = SegmentState::Done {
             offset: 0,
             len: bytes.len() as u32,
             crc: crc32fast::hash(bytes),
@@ -8537,7 +8537,7 @@ async fn write_failure_is_io_not_health() {
     pump(&mut owner, &mut messages).await;
     let mut job = pending_job(7);
     job.params.push(("monarr-transfer".into(), "t-7".into()));
-    job.files[0].segments[0].state = SegmentState::Done {
+    job.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: 100,
         crc: 1,
@@ -8575,7 +8575,7 @@ async fn failed_finalize_is_durable_and_never_marks_the_file_finalized() {
     let (_tmp, mut owner, _adapter, mut messages) = control_test_owner();
     pump(&mut owner, &mut messages).await;
     let mut job = pending_job(17);
-    job.files[0].segments[0].state = SegmentState::Done {
+    job.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: 100,
         crc: 1,
@@ -8610,7 +8610,7 @@ async fn zero_article_health_failure_skips_pp_admission() {
     let mut job = pending_job(8);
     job.params
         .push(("*Runner:LifecycleEligible".into(), "1".into()));
-    job.files[0].segments[0].state = SegmentState::Failed;
+    job.files[0].segments.make_mut()[0].state = SegmentState::Failed;
     recompute_job_totals(&mut job);
     owner.state.jobs.push(job);
     owner.check_job_complete(JobId(8));
@@ -9713,7 +9713,10 @@ async fn recurring_identity_mismatch_fails_the_job_io_after_the_limit() {
     owner.state.jobs.push(pending_job(1));
     owner.state.jobs.push(pending_job(2));
     let file = owner.state.job(JobId(1)).unwrap().files[0].id;
-    owner.state.job_mut(JobId(1)).unwrap().files[0].segments[0].state = SegmentState::Done {
+    owner.state.job_mut(JobId(1)).unwrap().files[0]
+        .segments
+        .make_mut()[0]
+        .state = SegmentState::Done {
         offset: 0,
         len: 1,
         crc: 0,
@@ -10276,20 +10279,22 @@ async fn unhealthy_restored_job_ends_with_leased_articles_and_paused_pars() {
     pump(&mut owner, &mut messages).await;
     let mut job = pending_job(81);
     job.status = JobStatus::Downloading;
-    job.files[0].segments[0].state = SegmentState::Failed;
+    job.files[0].segments.make_mut()[0].state = SegmentState::Failed;
     let mut leased = job.files[0].segments[0].clone();
     leased.number = 2;
     leased.state = SegmentState::Leased {
         server: ServerId(1),
     };
-    job.files[0].segments.push(leased);
+    job.files[0].segments = [job.files[0].segments.to_vec(), vec![leased]]
+        .concat()
+        .into();
     let mut par = job.files[0].clone();
     par.id = FileId(811);
     par.is_par2 = true;
     par.paused = true;
-    par.segments.truncate(1);
-    par.segments[0].size = 1;
-    par.segments[0].state = SegmentState::Pending;
+    par.segments = par.segments[..1].to_vec().into();
+    par.segments.make_mut()[0].size = 1;
+    par.segments.make_mut()[0].state = SegmentState::Pending;
     job.files.push(par);
     recompute_job_totals(&mut job);
     owner.state.jobs.push(job);
@@ -10391,7 +10396,7 @@ async fn download_only_worker_reports_failure_without_local_terminal_history() {
         owner.worker_mode = true;
         let mut job = pending_job(82);
         job.status = JobStatus::Downloading;
-        job.files[0].segments[0].state = SegmentState::Failed;
+        job.files[0].segments.make_mut()[0].state = SegmentState::Failed;
         recompute_job_totals(&mut job);
         job.params.push((
             nzbd_state::artifacts::WORKER_CONTROL_CONTEXT_PARAM.into(),

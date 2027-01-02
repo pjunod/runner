@@ -827,11 +827,7 @@ impl Owner {
                 .iter_mut()
                 .find(|candidate| candidate.id == *file)
             {
-                if let Some(segment) = file
-                    .segments
-                    .iter_mut()
-                    .find(|segment| segment.number == *number)
-                {
+                if let Some(segment) = file.segments.article(*number) {
                     // The ticket fences disk writers; still require the exact
                     // captured Done range so unrelated state can never be erased.
                     let captured = original
@@ -844,7 +840,7 @@ impl Owner {
                                 .find(|segment| segment.number == *number)
                         });
                     if captured.is_some_and(|captured| captured.state == segment.state) {
-                        segment.state = SegmentState::Pending;
+                        file.segments.set_state(*number, SegmentState::Pending);
                         file.finalized = false;
                         file.crc32 = None;
                     }
@@ -1962,7 +1958,8 @@ mod tests {
                             crc: crc32fast::hash(b"def"),
                         },
                     },
-                ],
+                ]
+                .into(),
             }],
             totals: Default::default(),
             status: JobStatus::Paused,
@@ -2047,9 +2044,9 @@ mod tests {
         let bytes = vec![0x5au8; BATCH_BYTES as usize + 4096];
         std::fs::write(allocation.path.join(".runner-file-1.part"), &bytes).unwrap();
         let mut job = fixture_job();
-        job.files[0].segments.truncate(1);
-        job.files[0].segments[0].size = bytes.len() as u32;
-        job.files[0].segments[0].state = SegmentState::Done {
+        job.files[0].segments = job.files[0].segments[..1].to_vec().into();
+        job.files[0].segments.make_mut()[0].size = bytes.len() as u32;
+        job.files[0].segments.make_mut()[0].state = SegmentState::Done {
             offset: 0,
             len: bytes.len() as u32,
             crc: crc32fast::hash(&bytes),
@@ -2093,8 +2090,8 @@ mod tests {
         let path = allocation.path.join(".runner-file-1.part");
         std::fs::write(&path, &bytes).unwrap();
         let mut job = fixture_job();
-        job.files[0].segments.truncate(1);
-        job.files[0].segments[0].state = SegmentState::Done {
+        job.files[0].segments = job.files[0].segments[..1].to_vec().into();
+        job.files[0].segments.make_mut()[0].state = SegmentState::Done {
             offset: 0,
             len: bytes.len() as u32,
             crc: crc32fast::hash(&bytes),
@@ -2282,7 +2279,7 @@ mod tests {
         assert_eq!(std::fs::read(&partial).unwrap(), b"abcBAD");
         // The owner accepted only the bad legacy range as Pending. The
         // surviving extent is checked again before a replacement writer opens.
-        job.files[0].segments[1].state = SegmentState::Pending;
+        job.files[0].segments.make_mut()[1].state = SegmentState::Pending;
         set_owner_param(
             &mut job.params,
             "*File:generation:1",

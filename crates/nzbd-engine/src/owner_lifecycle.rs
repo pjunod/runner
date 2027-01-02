@@ -499,7 +499,7 @@ impl Owner {
                         paused: false,
                         groups: Vec::new(),
                         date: None,
-                        segments: Vec::new(),
+                        segments: Default::default(),
                         crc32: None,
                         finalized: true,
                     });

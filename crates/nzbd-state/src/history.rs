@@ -2365,7 +2365,8 @@ mod tests {
                             },
                         ),
                         seg(2, SegmentState::Failed),
-                    ],
+                    ]
+                    .into(),
                     crc32: None,
                     finalized: true,
                 },
@@ -2385,7 +2386,8 @@ mod tests {
                             len: 1000,
                             crc: 1,
                         },
-                    )],
+                    )]
+                    .into(),
                     crc32: None,
                     finalized: true,
                 },

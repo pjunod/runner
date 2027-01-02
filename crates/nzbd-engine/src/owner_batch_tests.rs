@@ -74,7 +74,8 @@ fn pending_job(id: u32, file: FileId) -> Job {
                 number: 1,
                 size: 1,
                 state: SegmentState::Pending,
-            }],
+            }]
+            .into(),
         }],
         totals: Default::default(),
         status: JobStatus::Queued,
@@ -224,8 +225,8 @@ async fn same_root_verification_yields_to_resumed_job_after_publishing_progress(
     resumed.status = JobStatus::Queued;
     resumed.priority = 100;
     let resumed_bytes = b"resume";
-    resumed.files[0].segments[0].size = resumed_bytes.len() as u32;
-    resumed.files[0].segments[0].state = SegmentState::Done {
+    resumed.files[0].segments.make_mut()[0].size = resumed_bytes.len() as u32;
+    resumed.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: resumed_bytes.len() as u32,
         crc: crc32fast::hash(resumed_bytes),
@@ -527,7 +528,7 @@ async fn zero_display_totals_do_not_skip_real_done_range_validation() {
     std::fs::write(allocation.path.join(".runner-file-1.part"), b"x").unwrap();
     let mut job = pending_job(1, FileId(1));
     job.status = JobStatus::Paused;
-    job.files[0].segments[0].state = SegmentState::Done {
+    job.files[0].segments.make_mut()[0].state = SegmentState::Done {
         offset: 0,
         len: 1,
         crc: crc32fast::hash(b"y"),
@@ -716,11 +717,9 @@ async fn saves_waiting_for_a_slow_disk_do_not_each_hold_a_copy_of_the_queue() {
     let temp = tempfile::tempdir().unwrap();
     let (mut owner, _adapter, mut messages) = owner_fixture(&temp);
     pump_idle(&mut owner, &mut messages).await;
-    large_queue(&mut owner, 8, 5_000);
     let before = crate::alloc_probe::net_bytes();
-    let copy = owner.state.to_doc();
-    let one_copy = crate::alloc_probe::net_bytes() - before;
-    drop(copy);
+    large_queue(&mut owner, 8, 5_000);
+    let queue = crate::alloc_probe::net_bytes() - before;
 
     let release = block_lane(&mut owner).await;
     let (done, results) = std::sync::mpsc::channel();
@@ -732,8 +731,8 @@ async fn saves_waiting_for_a_slow_disk_do_not_each_hold_a_copy_of_the_queue() {
     }
     let held = crate::alloc_probe::net_bytes() - before;
     assert!(
-        held < one_copy * 2,
-        "64 pending saves hold {held} bytes; one queue copy is {one_copy}"
+        held < queue / 50,
+        "64 pending saves hold {held} bytes; the queue is {queue}"
     );
 
     release.send(()).unwrap();
@@ -748,6 +747,73 @@ async fn saves_waiting_for_a_slow_disk_do_not_each_hold_a_copy_of_the_queue() {
         saved.jobs[0].priority, 64,
         "every acknowledged change is durable"
     );
+    owner.drain_shutdown_results(&mut messages).await;
+}
+
+/// Article records are nearly all of a large queue. Saving it, remembering what
+/// was saved and changing it meanwhile must not copy more than the changed file.
+#[tokio::test]
+async fn a_large_queue_is_held_once_through_repeated_saves() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut owner, _adapter, mut messages) = owner_fixture(&temp);
+    pump_idle(&mut owner, &mut messages).await;
+    let live = crate::alloc_probe::net_bytes;
+    let before = live();
+    large_queue(&mut owner, 40, 1_000);
+    let queue = live() - before;
+
+    let before = live();
+    let captured = owner.state.to_doc();
+    let rows = owner.state.jobs.clone();
+    let copies = live() - before;
+    assert!(copies < queue / 50, "copies: {copies} of {queue} bytes");
+    drop(rows);
+
+    let mut encoder = nzbd_state::SnapshotEncoder::default();
+    let before = live();
+    let encoded = encoder.encode(captured).unwrap();
+    let kept = live() - before - encoded.capacity() as isize;
+    let limit = encoded.len() as isize * 2 + queue / 50;
+    assert!(
+        kept < limit,
+        "the encoder keeps {kept} bytes of a {queue} byte queue, over {limit}"
+    );
+
+    // Progress during a save unshares one file, then shares again.
+    let captured = owner.state.to_doc();
+    let article = SegRef {
+        job: JobId(7),
+        file: FileId(7),
+        seg_number: 500,
+    };
+    let before = live();
+    assert!(owner.state.set_segment_state(article, SegmentState::Failed));
+    let unshared = live() - before;
+    assert!(
+        unshared < queue / 40 + queue / 50,
+        "one changed article copied {unshared} of {queue} bytes"
+    );
+    assert_eq!(
+        captured.jobs[6].files[0].segments[499].state,
+        SegmentState::Pending,
+        "a captured document never changes"
+    );
+    encoder.encode(captured).unwrap();
+    assert_eq!(encoder.stats().reused_jobs, 40);
+    let expected = serde_json::to_vec(&owner.state.to_doc()).unwrap();
+    let encoded = encoder.encode(owner.state.to_doc()).unwrap();
+    assert_eq!(encoder.stats().encoded_jobs, 1);
+    assert_eq!(
+        SnapshotStore::decode_json_bytes(&encoded).unwrap().as_ref(),
+        expected
+    );
+    let after = live();
+    for priority in 1..=50 {
+        owner.state.jobs[0].priority = priority;
+        encoder.encode(owner.state.to_doc()).unwrap();
+    }
+    let grown = live() - after;
+    assert!(grown < queue / 50, "50 more saves kept {grown} bytes");
     owner.drain_shutdown_results(&mut messages).await;
 }
 
