@@ -11876,6 +11876,7 @@ fn save_spacing(last_save_ms: u64) -> Duration {
 fn combine_crcs(sorted: &[(u64, u32, u32)]) -> Option<u32> {
     let mut expect = 0u64;
     let mut acc: Option<u32> = None;
+    let mut combiner = nzbd_yenc::Crc32Combiner::new();
     for (off, len, crc) in sorted {
         if *off != expect {
             return None;
@@ -11883,7 +11884,7 @@ fn combine_crcs(sorted: &[(u64, u32, u32)]) -> Option<u32> {
         expect += *len as u64;
         acc = Some(match acc {
             None => *crc,
-            Some(prev) => nzbd_yenc::crc32_combine(prev, *crc, *len as u64),
+            Some(prev) => combiner.combine(prev, *crc, u64::from(*len)),
         });
     }
     acc

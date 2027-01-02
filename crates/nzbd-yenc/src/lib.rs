@@ -459,46 +459,80 @@ fn gf2_matrix_square(square: &mut [u32; 32], mat: &[u32; 32]) {
     }
 }
 
-/// CRC32 of the concatenation of two byte ranges, given `crc1 = crc(A)`,
-/// `crc2 = crc(B)` and `len2 = B.len()`.
-pub fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
-    if len2 == 0 {
-        return crc1;
-    }
-    let mut even = [0u32; 32];
-    let mut odd = [0u32; 32];
+/// Merges CRCs of adjacent byte ranges, keeping the operator for the last
+/// length it saw.
+///
+/// Building that operator is nearly all of the cost, and the pieces of a file
+/// are all the same length except the last. Use one combiner for a whole run
+/// of pieces: a large file has over 100,000 of them.
+#[derive(Debug, Default)]
+pub struct Crc32Combiner {
+    /// The length the operator advances a CRC by, and the operator.
+    operator: Option<(u64, [u32; 32])>,
+    #[cfg(test)]
+    operators_built: usize,
+}
 
+impl Crc32Combiner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// CRC32 of the concatenation of two byte ranges, given `crc1 = crc(A)`,
+    /// `crc2 = crc(B)` and `len2 = B.len()`.
+    pub fn combine(&mut self, crc1: u32, crc2: u32, len2: u64) -> u32 {
+        if len2 == 0 {
+            return crc1;
+        }
+        let operator = match &self.operator {
+            Some((len, operator)) if *len == len2 => operator,
+            _ => {
+                #[cfg(test)]
+                {
+                    self.operators_built += 1;
+                }
+                &self.operator.insert((len2, zero_bytes_operator(len2))).1
+            }
+        };
+        gf2_matrix_times(operator, crc1) ^ crc2
+    }
+}
+
+/// The GF(2) matrix that advances a CRC over `len` zero bytes.
+fn zero_bytes_operator(mut len: u64) -> [u32; 32] {
     // operator for one zero bit
-    odd[0] = 0xEDB8_8320;
-    let mut row = 1u32;
-    for item in odd.iter_mut().skip(1) {
-        *item = row;
-        row <<= 1;
+    let mut power = [0u32; 32];
+    power[0] = 0xEDB8_8320;
+    for (n, item) in power.iter_mut().enumerate().skip(1) {
+        *item = 1 << (n - 1);
     }
-    gf2_matrix_square(&mut even, &odd); // two zero bits
-    gf2_matrix_square(&mut odd, &even); // four zero bits
-
-    let mut crc1 = crc1;
-    let mut len2 = len2;
+    let mut square = [0u32; 32];
+    // two, four, then eight zero bits: one zero byte
+    for _ in 0..3 {
+        gf2_matrix_square(&mut square, &power);
+        power = square;
+    }
+    let mut operator: [u32; 32] = std::array::from_fn(|n| 1 << n); // identity
     loop {
-        gf2_matrix_square(&mut even, &odd);
-        if len2 & 1 != 0 {
-            crc1 = gf2_matrix_times(&even, crc1);
+        if len & 1 != 0 {
+            for column in &mut operator {
+                *column = gf2_matrix_times(&power, *column);
+            }
         }
-        len2 >>= 1;
-        if len2 == 0 {
-            break;
+        len >>= 1;
+        if len == 0 {
+            return operator;
         }
-        gf2_matrix_square(&mut odd, &even);
-        if len2 & 1 != 0 {
-            crc1 = gf2_matrix_times(&odd, crc1);
-        }
-        len2 >>= 1;
-        if len2 == 0 {
-            break;
-        }
+        gf2_matrix_square(&mut square, &power);
+        power = square;
     }
-    crc1 ^ crc2
+}
+
+/// CRC32 of the concatenation of two byte ranges, given `crc1 = crc(A)`,
+/// `crc2 = crc(B)` and `len2 = B.len()`. To merge a run of pieces, use one
+/// [`Crc32Combiner`] instead.
+pub fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
+    Crc32Combiner::new().combine(crc1, crc2, len2)
 }
 
 // ---------------------------------------------------------------------------
@@ -761,5 +795,43 @@ mod tests {
         assert_eq!(combined, crc(&whole));
         // zero-length second range is the identity
         assert_eq!(crc32_combine(crc(&a), 0, 0), crc(&a));
+    }
+
+    #[test]
+    fn combiner_matches_the_real_crc_for_mixed_lengths() {
+        let data = prng_bytes(41, 20_000);
+        let mut combiner = Crc32Combiner::new();
+        let mut at = 0;
+        let mut whole = crc(&[]);
+        for len in [1usize, 1, 0, 7, 7, 4096, 4096, 3, 4096, 1023, 1024, 5000] {
+            let piece = &data[at..at + len];
+            whole = combiner.combine(whole, crc(piece), len as u64);
+            at += len;
+            assert_eq!(whole, crc(&data[..at]), "after a {len}-byte piece");
+        }
+    }
+
+    #[test]
+    fn combiner_handles_lengths_past_32_bits() {
+        // Advancing over A zero bytes then B equals advancing over A + B.
+        let (a, b) = (u64::from(u32::MAX) + 12_345, 7_000_000_001);
+        for seed in [1, 0xDEAD_BEEF, u32::MAX] {
+            assert_eq!(
+                crc32_combine(crc32_combine(seed, 0, a), 0, b),
+                crc32_combine(seed, 0, a + b)
+            );
+        }
+    }
+
+    #[test]
+    fn combiner_builds_one_operator_for_equal_pieces() {
+        let mut combiner = Crc32Combiner::new();
+        let mut whole = 1;
+        for piece in 0..1_000 {
+            whole = combiner.combine(whole, piece, 716_800);
+        }
+        assert_eq!(combiner.operators_built, 1);
+        combiner.combine(whole, 9, 1_234); // the shorter last piece
+        assert_eq!(combiner.operators_built, 2);
     }
 }
