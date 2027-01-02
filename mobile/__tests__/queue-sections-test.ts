@@ -57,6 +57,20 @@ test('groups by activity while preserving queue positions within each section', 
   ]);
 });
 
+test('work in progress comes before downloads waiting to post-process', () => {
+  const sections = sectionQueueJobs([
+    job(1, 'queued'),
+    job(2, 'post_queued'),
+    job(3, 'failed'),
+    job(4, { post: { stage: 'move' } }),
+    job(5, 'downloading'),
+  ]);
+
+  expect(sections.map((section) => section.definition.key)).toEqual([
+    'downloading', 'moving', 'attention', 'post_queued', 'waiting',
+  ]);
+});
+
 test('grouping uses an open stage when delayed PAR completion left a stale status', () => {
   const stale = job(402, 'completed');
   stale.stages = [{ stage: 'par_verify', started_at_unix: 1002 }];
