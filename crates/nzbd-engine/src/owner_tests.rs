@@ -4614,6 +4614,53 @@ async fn delayed_par_download_keeps_the_open_post_span() {
     );
 }
 
+/// Live failure: with one download slot, a long priority-100 download kept a
+/// finished job's recovery volume waiting until repair gave up and the job's
+/// source was deleted.
+#[tokio::test]
+async fn delayed_par_fetch_is_leased_while_a_higher_priority_job_downloads() {
+    let (_tmp, mut owner, _adapter, mut messages) = control_test_owner();
+    pump(&mut owner, &mut messages).await;
+    install_control_test_server(&mut owner);
+    owner.state.max_active_downloads = 1;
+
+    let mut repairing = restarted_recovery_job(1, SegmentState::Pending);
+    repairing.status = JobStatus::Post {
+        stage: PostStage::ParVerify,
+    };
+    repairing.files[0].paused = true;
+    let volume = repairing.files[0].id;
+    let mut long = pending_job(2);
+    long.priority = 100;
+    long.status = JobStatus::Downloading;
+    let mut segments = Vec::new();
+    for number in 1..=50 {
+        let mut segment = long.files[0].segments[0].clone();
+        segment.number = number;
+        segments.push(segment);
+    }
+    long.files[0].segments = segments.into();
+    recompute_job_totals(&mut long);
+    owner.state.jobs = vec![repairing, long];
+    for id in [JobId(1), JobId(2)] {
+        allocate_for_test(&mut owner, &mut messages, id, false).await;
+    }
+    owner.writer_for(JobId(1), volume);
+    owner.writer_for(JobId(2), FileId(20));
+    pump(&mut owner, &mut messages).await;
+
+    let before = owner.grant_work(ServerId(1), 1);
+    assert_eq!(before[0].r.job, JobId(2));
+    assert_eq!(owner.unpause_par_blocks(JobId(1), 1, None), 1);
+
+    let leased: Vec<_> = owner
+        .grant_work(ServerId(1), 2)
+        .iter()
+        .map(|lease| lease.r.file)
+        .collect();
+    assert_eq!(leased, vec![volume, FileId(20)]);
+}
+
 #[tokio::test]
 async fn restarted_delayed_par_completion_recovers_from_the_persisted_open_span() {
     let (_tmp, mut owner, _epoch, mut messages) = guard_test_owner(Tuning::default());
@@ -9296,16 +9343,24 @@ async fn check_pending_writer_yields_owner_without_rescanning(post_fetch: bool) 
     release.send(()).unwrap();
     pump(&mut owner, &mut messages).await;
 
-    assert!(leases.is_empty());
-    assert_eq!(
-        attempts, 1,
-        "unready writer must yield the owner, not rescan once per queued job"
-    );
     assert!(matches!(blocked_segment, SegmentState::Pending));
-    assert!(
-        matches!(second_segment, SegmentState::Pending),
-        "active-download cap must remain in force"
-    );
+    if post_fetch {
+        // A repair fetch is outside the one slot, so the regular job in that
+        // slot keeps downloading while the recovery file's writer is born.
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].r.job, JobId(2));
+        assert_eq!(attempts, 2, "one rescan for the one waiting repair");
+    } else {
+        assert!(leases.is_empty());
+        assert_eq!(
+            attempts, 1,
+            "unready writer must yield the owner, not rescan once per queued job"
+        );
+        assert!(
+            matches!(second_segment, SegmentState::Pending),
+            "active-download cap must remain in force"
+        );
+    }
     assert!(birth_still_pending);
     assert!(
         !extra_births,
@@ -9327,7 +9382,7 @@ async fn pending_writer_birth_yields_owner_without_rescanning_queue() {
 }
 
 #[tokio::test]
-async fn pending_post_fetch_writer_yields_owner_without_rescanning_queue() {
+async fn pending_post_fetch_writer_does_not_stall_the_regular_slot() {
     check_pending_writer_yields_owner_without_rescanning(true).await;
 }
 

@@ -1560,39 +1560,29 @@ pub fn next_for_server(
 ) -> SelectionResult {
     let mut exhausted = Vec::new();
 
-    let mut order: Vec<&Job> = state
-        .jobs
-        .iter()
-        .filter(|j| !ctx.delegated.contains_key(&j.id) || ctx.post_fetch_files.contains_key(&j.id))
-        .filter(|j| ctx.regular_downloads || ctx.post_fetch_files.contains_key(&j.id))
-        .filter(|j| job_schedulable(j, state.download_paused || ctx.soft_hold))
-        // A job whose every remaining segment is already leased has no
-        // work to hand out. Letting it hold an active slot would spend
-        // the slot on nothing, and would stall the pipe at the tail of
-        // every job — which is the one place nzbd has always overlapped.
-        .filter(|j| has_backend_work(j, ctx.now_unix, ctx.post_fetch_files.get(&j.id)))
-        .collect();
-    // Stable sort: equal priorities keep their queue-vec order, which is
-    // user-controlled (move top/up/down/bottom) and persisted.
-    order.sort_by_key(|j| scheduling_priority(j, ctx.now_unix));
-
-    // The active set: the highest-priority jobs with work, at most
-    // `max_active_downloads` of them. Priority decides WHO downloads;
-    // within the set every job gets an equal share of the connections,
-    // because "three at once" that silently gave one of them 95% of the
-    // pipe would not be three at once.
-    let cap = clamp_active_downloads(state.max_active_downloads) as usize;
-    order.truncate(cap);
+    let ServedJobs {
+        mut repairs,
+        mut regular,
+    } = served_jobs(
+        state,
+        ctx.delegated,
+        ctx.post_fetch_files,
+        ctx.regular_downloads,
+        ctx.soft_hold,
+        ctx.now_unix,
+    );
 
     // Rotate so successive grants start at successive jobs. With a cap of
     // 1 this is a no-op and selection is exactly the head-of-queue scan
     // it has always been.
-    if order.len() > 1 {
-        let by = ctx.rotate % order.len();
-        order.rotate_left(by);
+    for group in [&mut repairs, &mut regular] {
+        if group.len() > 1 {
+            let by = ctx.rotate % group.len();
+            group.rotate_left(by);
+        }
     }
 
-    for job in order {
+    for job in repairs.into_iter().chain(regular) {
         let allowed_files = ctx.post_fetch_files.get(&job.id);
         for file in &job.files {
             if file.paused
@@ -1643,6 +1633,54 @@ pub fn next_for_server(
     }
 }
 
+/// The jobs that may hand out segments right now.
+struct ServedJobs<'a> {
+    /// Finished downloads whose repair is waiting for delayed PAR2 files.
+    repairs: Vec<&'a Job>,
+    /// Ordinary downloads, at most `max_active_downloads` of them.
+    regular: Vec<&'a Job>,
+}
+
+/// The one rule for who downloads, highest priority first in each group.
+///
+/// A repair fetch belongs to the post-processing lane: its job has finished
+/// its turn as a download and holds a post slot until the files arrive, or
+/// until repair gives up and the job fails. It therefore neither waits for
+/// nor occupies one of the `max_active_downloads` slots, and is served first.
+/// That is bounded: only the files repair authorized are fetched.
+fn served_jobs<'a>(
+    state: &'a QueueState,
+    delegated: &HashMap<JobId, String>,
+    post_fetch_files: &HashMap<JobId, HashSet<FileId>>,
+    regular_downloads: bool,
+    soft_hold: bool,
+    now_unix: i64,
+) -> ServedJobs<'a> {
+    let (mut repairs, mut regular): (Vec<&Job>, Vec<&Job>) = state
+        .jobs
+        .iter()
+        .filter(|j| {
+            post_fetch_files.contains_key(&j.id)
+                || (regular_downloads && !delegated.contains_key(&j.id))
+        })
+        .filter(|j| job_schedulable(j, state.download_paused || soft_hold))
+        // A job whose every remaining segment is already leased has no
+        // work to hand out. Letting it hold an active slot would spend
+        // the slot on nothing, and would stall the pipe at the tail of
+        // every job — which is the one place nzbd has always overlapped.
+        .filter(|j| has_backend_work(j, now_unix, post_fetch_files.get(&j.id)))
+        .partition(|j| post_fetch_files.contains_key(&j.id));
+    // Stable sort: equal priorities keep their queue-vec order, which is
+    // user-controlled (move top/up/down/bottom) and persisted.
+    repairs.sort_by_key(|j| scheduling_priority(j, now_unix));
+    regular.sort_by_key(|j| scheduling_priority(j, now_unix));
+    // Priority decides WHO downloads; within the set every job gets an equal
+    // share of the connections, because "three at once" that silently gave
+    // one of them 95% of the pipe would not be three at once.
+    regular.truncate(clamp_active_downloads(state.max_active_downloads) as usize);
+    ServedJobs { repairs, regular }
+}
+
 /// Does this job have at least one segment that could be handed out?
 /// Short-circuits on the first hit, so the common "yes" case is cheap.
 fn has_backend_work(job: &Job, now_unix: i64, allowed_files: Option<&HashSet<FileId>>) -> bool {
@@ -1689,9 +1727,10 @@ fn scheduling_priority(job: &Job, now_unix: i64) -> (bool, std::cmp::Reverse<i32
     (stalled_retry, std::cmp::Reverse(job.priority))
 }
 
-/// The jobs that may download right now, highest priority first. Shares
-/// its filter and ordering with [`next_for_server`] so the set the
-/// scheduler feeds and the set the status labels reflect cannot drift.
+/// The jobs that may download right now: repair fetches, then regular
+/// downloads, highest priority first in each. Shares [`served_jobs`] with
+/// [`next_for_server`] so the set the scheduler feeds and the set the status
+/// labels reflect cannot drift.
 pub fn active_set(
     state: &QueueState,
     delegated: &HashMap<JobId, String>,
@@ -1709,17 +1748,20 @@ pub(crate) fn active_set_with_recovery(
     soft_hold: bool,
     now_unix: i64,
 ) -> Vec<JobId> {
-    let mut order: Vec<&Job> = state
-        .jobs
-        .iter()
-        .filter(|j| !delegated.contains_key(&j.id) || post_fetch_files.contains_key(&j.id))
-        .filter(|j| regular_downloads || post_fetch_files.contains_key(&j.id))
-        .filter(|j| job_schedulable(j, state.download_paused || soft_hold))
-        .filter(|j| has_backend_work(j, now_unix, post_fetch_files.get(&j.id)))
-        .collect();
-    order.sort_by_key(|j| scheduling_priority(j, now_unix));
-    order.truncate(clamp_active_downloads(state.max_active_downloads) as usize);
-    order.iter().map(|j| j.id).collect()
+    let served = served_jobs(
+        state,
+        delegated,
+        post_fetch_files,
+        regular_downloads,
+        soft_hold,
+        now_unix,
+    );
+    served
+        .repairs
+        .into_iter()
+        .chain(served.regular)
+        .map(|j| j.id)
+        .collect()
 }
 
 /// Jobs claiming to download that are neither in the active set nor
@@ -2424,11 +2466,19 @@ mod tests {
     /// cursor per lease and marking each segment Leased — and report
     /// which job each went to.
     fn grant(q: &mut QueueState, servers: &[ServerDef], n: usize) -> Vec<JobId> {
+        grant_with_recovery(q, servers, &HashMap::new(), n)
+    }
+
+    fn grant_with_recovery(
+        q: &mut QueueState,
+        servers: &[ServerDef],
+        recovery: &HashMap<JobId, HashSet<FileId>>,
+        n: usize,
+    ) -> Vec<JobId> {
         let ladder = Ladder::new(servers);
         let mut attempts = HashMap::new();
         let not_blocked = |_: ServerId| false;
         let no_delegation: HashMap<JobId, String> = HashMap::new();
-        let no_recovery: HashMap<JobId, HashSet<FileId>> = HashMap::new();
         let mut out = Vec::new();
         for i in 0..n {
             let mut ctx = SelectionCtx {
@@ -2436,7 +2486,7 @@ mod tests {
                 attempts: &mut attempts,
                 is_blocked: &not_blocked,
                 delegated: &no_delegation,
-                post_fetch_files: &no_recovery,
+                post_fetch_files: recovery,
                 regular_downloads: true,
                 article_retries: 3,
                 now_unix: 1_800_000_000,
@@ -2689,6 +2739,85 @@ mod tests {
             got,
             vec![a, a, b, b],
             "once a is fully leased, b starts rather than the pipe idling"
+        );
+    }
+
+    /// A queue with one job waiting for its delayed PAR2 volume, and the
+    /// files repair authorized for it.
+    fn repair_waiting(q: &mut QueueState) -> (JobId, HashMap<JobId, HashSet<FileId>>) {
+        let id = q.admit_nzb(
+            "repair".into(),
+            &sample_nzb(&[("r.rar", 1), ("r.vol00+02.par2", 2)]),
+            None,
+            0,
+            true,
+        );
+        let job = q.job_mut(id).unwrap();
+        job.files[0].segments.make_mut()[0].state = SegmentState::Failed;
+        let volume = job.files.iter_mut().find(|f| f.is_par2).unwrap();
+        volume.paused = false;
+        let recovery = HashMap::from([(id, HashSet::from([volume.id]))]);
+        (id, recovery)
+    }
+
+    /// Repair gives up on a job whose recovery files do not arrive in time,
+    /// so a long higher-priority download must not keep them waiting.
+    #[test]
+    fn a_repair_fetch_is_not_starved_by_a_higher_priority_download() {
+        let mut q = QueueState::default();
+        assert_eq!(q.max_active_downloads, 1);
+        let (repair, recovery) = repair_waiting(&mut q);
+        let high = q.admit_nzb(
+            "high".into(),
+            &sample_nzb(&[("h.bin", 50)]),
+            None,
+            100,
+            true,
+        );
+        let next = q.admit_nzb("next".into(), &sample_nzb(&[("n.bin", 4)]), None, 50, true);
+        let none = HashMap::new();
+
+        assert_eq!(
+            active_set_with_recovery(&q, &none, &recovery, true, false, 0),
+            vec![repair, high],
+            "the fetch is served beside the one regular slot, not in it"
+        );
+        let got = grant_with_recovery(&mut q, &[server(1, 0)], &recovery, 6);
+        assert_eq!(got, vec![repair, repair, high, high, high, high]);
+        assert!(!got.contains(&next), "the regular cap is still one");
+    }
+
+    /// The exemption is from the slot count only.
+    #[test]
+    fn pause_still_stops_a_repair_fetch() {
+        let mut q = QueueState::default();
+        let (repair, recovery) = repair_waiting(&mut q);
+        let servers = [server(1, 0)];
+
+        q.download_paused = true;
+        assert!(grant_with_recovery(&mut q, &servers, &recovery, 1).is_empty());
+        q.download_paused = false;
+        q.job_mut(repair).unwrap().status = JobStatus::Paused;
+        assert!(grant_with_recovery(&mut q, &servers, &recovery, 1).is_empty());
+        q.job_mut(repair).unwrap().status = JobStatus::Queued;
+        assert_eq!(
+            grant_with_recovery(&mut q, &servers, &recovery, 1),
+            vec![repair]
+        );
+    }
+
+    /// A torrent outside the active set is paused by the scheduler, so a
+    /// repair fetch must not push a running one out.
+    #[test]
+    fn a_repair_fetch_does_not_displace_a_torrent() {
+        const NOW: i64 = 1_800_000_000;
+        let mut q = QueueState::default();
+        let (repair, recovery) = repair_waiting(&mut q);
+        let torrent =
+            admit_fake_torrent(&mut q, 0, nzbd_types::TorrentPhase::Downloading, Some(NOW));
+        assert_eq!(
+            active_set_with_recovery(&q, &HashMap::new(), &recovery, true, false, NOW),
+            vec![repair, torrent]
         );
     }
 

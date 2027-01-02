@@ -1,5 +1,18 @@
 # nzbd — Project Status
 
+## Repair no longer waits behind a long download — 2027-01-02 (no version bump)
+
+A 5.3 GB release with one missing article out of 7,394 failed as beyond repair
+and was deleted. Repair had asked for a recovery file, but with
+`max_active_downloads = 1` that fetch competed for the single download slot. A
+priority-100 download held it, and nothing was fetched in the 10 minutes
+repair waits.
+
+Recovery files now download outside the slot limit and ahead of regular jobs.
+The number of regular downloads is unchanged, and a repair fetch no longer
+pushes a running torrent out of its slot. Pausing and quotas still stop
+recovery fetches.
+
 ## A large queue is held in memory once — 2027-01-01 (no version bump)
 
 The fix below limited waiting saves, but Runner still copied every article
